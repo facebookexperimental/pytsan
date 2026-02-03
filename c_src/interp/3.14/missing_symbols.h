@@ -144,3 +144,6 @@ _Py_CODEUNIT *
 PyTSAN__Py_call_instrumentation_jump(
     _Py_CODEUNIT *instr, PyThreadState *tstate, int event,
     _PyInterpreterFrame *frame, _Py_CODEUNIT *src, _Py_CODEUNIT *dest);
+
+#define _PyMem_FreeDelayed PyTSAN__PyMem_FreeDelayed
+void PyTSAN__PyMem_FreeDelayed(void *ptr, size_t size);

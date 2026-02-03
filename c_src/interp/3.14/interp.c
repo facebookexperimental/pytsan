@@ -452,13 +452,24 @@ static int init_func_vectorcall() {
 }
 
 int PyTSAN_InitInterp() {
+    // Ensure pytsan is initialized before any other threads are started.
+    // This is necessary to avoid problems with thread-local bytecode and
+    // our _PyMem_FreeDelayed stub implementation.
+    PyInterpreterState *interp = PyInterpreterState_Get();
+    Py_ssize_t thread_count = _Py_atomic_load_ssize_relaxed(&interp->threads.count);
+    if (thread_count > 1) {
+        PyErr_SetString(PyExc_RuntimeError,
+            "pytsan must be enabled before starting additional threads");
+        return -1;
+    }
+
     if (init_func_vectorcall() < 0) {
         return -1;
     }
     if (init_instrumentation_constants() < 0) {
         return -1;
     }
-    _PyInterpreterState_SetEvalFrameFunc(PyInterpreterState_Get(), PyTSAN_EvalFrame);
+    _PyInterpreterState_SetEvalFrameFunc(interp, PyTSAN_EvalFrame);
     return 0;
 }
 
