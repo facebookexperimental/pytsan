@@ -125,3 +125,10 @@ int PyTSAN__Py_call_instrumentation_arg(
 int PyTSAN__Py_call_instrumentation_line(PyThreadState *, _PyInterpreterFrame *, _Py_CODEUNIT *, _Py_CODEUNIT *) {
     return unsupported();
 }
+
+void PyTSAN__PyMem_FreeDelayed(void *ptr, size_t) {
+    // The real implementation uses QSBR for safe delayed reclamation in
+    // free-threaded builds. We don't need it since we make sure pytsan is
+    // enabled *before* starting new threads.
+    PyMem_Free(ptr);
+}
