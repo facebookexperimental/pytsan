@@ -350,7 +350,7 @@ dummy_func(
 
         override op(_LOAD_ATTR, (owner -- attr, self_or_null[oparg&1])) {
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg >> 1);
-            int err = PyTSAN_HandleAttrRead(PyStackRef_AsPyObjectBorrow(owner), name);
+            int err = PyTSAN_HandleKeyRead(PyStackRef_AsPyObjectBorrow(owner), name);
             if (err < 0) {
                 ERROR_NO_POP();
             }
@@ -369,7 +369,7 @@ dummy_func(
 
         override op(_STORE_ATTR, (v, owner --)) {
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
-            int err = PyTSAN_HandleAttrWrite(PyStackRef_AsPyObjectBorrow(owner), name);
+            int err = PyTSAN_HandleKeyWrite(PyStackRef_AsPyObjectBorrow(owner), name);
             if (err == 0) {
                 err = PyObject_SetAttr(PyStackRef_AsPyObjectBorrow(owner),
                                        name, PyStackRef_AsPyObjectBorrow(v));
@@ -380,7 +380,7 @@ dummy_func(
 
         override inst(DELETE_ATTR, (owner --)) {
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
-            int err = PyTSAN_HandleAttrWrite(PyStackRef_AsPyObjectBorrow(owner), name);
+            int err = PyTSAN_HandleKeyWrite(PyStackRef_AsPyObjectBorrow(owner), name);
             if (err == 0) {
                 err = PyObject_DelAttr(PyStackRef_AsPyObjectBorrow(owner), name);
             }

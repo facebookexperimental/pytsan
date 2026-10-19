@@ -5247,7 +5247,7 @@
             owner = stack_pointer[-1];
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            int err = PyTSAN_HandleAttrWrite(PyStackRef_AsPyObjectBorrow(owner), name);
+            int err = PyTSAN_HandleKeyWrite(PyStackRef_AsPyObjectBorrow(owner), name);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (err == 0) {
                 _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -8053,7 +8053,7 @@
                 self_or_null = &stack_pointer[0];
                 PyObject *name = GETITEM(FRAME_CO_NAMES, oparg >> 1);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
-                int err = PyTSAN_HandleAttrRead(PyStackRef_AsPyObjectBorrow(owner), name);
+                int err = PyTSAN_HandleKeyRead(PyStackRef_AsPyObjectBorrow(owner), name);
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 if (err < 0) {
                     JUMP_TO_LABEL(error);
@@ -11055,7 +11055,7 @@
                 v = stack_pointer[-2];
                 PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
-                int err = PyTSAN_HandleAttrWrite(PyStackRef_AsPyObjectBorrow(owner), name);
+                int err = PyTSAN_HandleKeyWrite(PyStackRef_AsPyObjectBorrow(owner), name);
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 if (err == 0) {
                     _PyFrame_SetStackPointer(frame, stack_pointer);

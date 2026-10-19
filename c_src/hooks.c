@@ -178,10 +178,10 @@ static PyObject* name##_vectorcall(                                          \
     return name##_vectorcall_original(callable, args, nargsf, kwnames);        \
 }
 
-DEFINE_ATTRIBUTE_BUILTIN(getattr, 2, 3, PyTSAN_HandleAttrRead)
-DEFINE_ATTRIBUTE_BUILTIN(hasattr, 2, 2, PyTSAN_HandleAttrRead)
-DEFINE_ATTRIBUTE_BUILTIN(setattr, 3, 3, PyTSAN_HandleAttrWrite)
-DEFINE_ATTRIBUTE_BUILTIN(delattr, 2, 2, PyTSAN_HandleAttrWrite)
+DEFINE_ATTRIBUTE_BUILTIN(getattr, 2, 3, PyTSAN_HandleKeyRead)
+DEFINE_ATTRIBUTE_BUILTIN(hasattr, 2, 2, PyTSAN_HandleKeyRead)
+DEFINE_ATTRIBUTE_BUILTIN(setattr, 3, 3, PyTSAN_HandleKeyWrite)
+DEFINE_ATTRIBUTE_BUILTIN(delattr, 2, 2, PyTSAN_HandleKeyWrite)
 // NOLINTEND(facebook-avoid-non-const-global-variables)
 
 static int install_attribute_builtins(void) {

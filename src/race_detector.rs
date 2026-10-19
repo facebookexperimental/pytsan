@@ -57,7 +57,7 @@ pub fn init_race_log(log_path: &Option<String>) -> io::Result<()> {
 }
 
 type Addr = usize;
-type AttributeName = Vec<u32>;
+type Key = Vec<u32>;
 
 thread_local! {
     static IN_HOOK: Cell<bool> = const { Cell::new(false) };
@@ -281,7 +281,7 @@ pub struct RaceDetector {
     // State for "variables" (e.g. lists, dicts) that we monitor for races
     // TODO: This will scale poorly.
     vars: Mutex<HashMap<Addr, Var>>,
-    attributes: Mutex<HashMap<Addr, HashMap<AttributeName, Var>>>,
+    keys: Mutex<HashMap<Addr, HashMap<Key, Var>>>,
 }
 
 impl RaceDetector {
@@ -289,7 +289,7 @@ impl RaceDetector {
         Self {
             locks: Mutex::new(HashMap::new()),
             vars: Mutex::new(HashMap::new()),
-            attributes: Mutex::new(HashMap::new()),
+            keys: Mutex::new(HashMap::new()),
         }
     }
 
@@ -317,20 +317,20 @@ impl RaceDetector {
         self.map_var(vaddr, |var| var.write(thread, stack))
     }
 
-    fn handle_attribute(
+    fn handle_key(
         &self,
         thread: &Thread,
         owner: Addr,
-        name: &[u32],
+        key: &[u32],
         stack: PyStack,
         kind: AccessKind,
     ) -> Option<Access> {
-        let mut attributes = self.attributes.lock().unwrap();
-        let fields = attributes.entry(owner).or_default();
-        if !fields.contains_key(name) {
-            fields.insert(name.to_owned(), Var::new());
+        let mut keys = self.keys.lock().unwrap();
+        let vars = keys.entry(owner).or_default();
+        if !vars.contains_key(key) {
+            vars.insert(key.to_owned(), Var::new());
         }
-        let var = fields.get_mut(name).unwrap();
+        let var = vars.get_mut(key).unwrap();
         match kind {
             AccessKind::Read => var.read(thread, stack),
             AccessKind::Write => var.write(thread, stack),
@@ -369,7 +369,7 @@ impl RaceDetector {
             let mut lock_map = self.locks.lock().unwrap();
             lock_map.remove(&addr);
         }
-        self.attributes.lock().unwrap().remove(&addr);
+        self.keys.lock().unwrap().remove(&addr);
     }
 }
 
@@ -552,7 +552,7 @@ struct Race {
     cur_access: AccessKind,
     prev_stack: PyStack,
     prev_access: AccessKind,
-    attribute: Option<AttributeName>,
+    key: Option<Key>,
 }
 
 impl Race {
@@ -567,7 +567,7 @@ impl Race {
             cur_access,
             prev_stack,
             prev_access,
-            attribute: None,
+            key: None,
         }
     }
 }
@@ -596,9 +596,9 @@ fn report_race(vaddr: Addr, race: Race, log: &mut impl io::Write) -> io::Result<
         vaddr,
         unsafe { describe_object(vaddr) }
     )?;
-    if let Some(name) = &race.attribute {
+    if let Some(key) = &race.key {
         write!(log, "Attribute: \"")?;
-        for &codepoint in name {
+        for &codepoint in key {
             match codepoint {
                 34 => write!(log, "\\\"")?,
                 92 => write!(log, "\\\\")?,
@@ -688,30 +688,25 @@ pub extern "C" fn PyTSAN_HandleRead(obj: *const ffi::PyObject) -> c_int {
     0
 }
 
-fn handle_attribute(
-    obj: *const ffi::PyObject,
-    name: *mut ffi::PyObject,
-    kind: AccessKind,
-) -> c_int {
+fn handle_key(obj: *const ffi::PyObject, key: *mut ffi::PyObject, kind: AccessKind) -> c_int {
     let Some(_guard) = HookGuard::enter() else {
         return 0;
     };
-    let length = unsafe { ffi::PyUnicode_GetLength(name) };
+    let length = unsafe { ffi::PyUnicode_GetLength(key) };
     if length < 0 {
         return -1;
     }
-    // Attribute names can contain null characters and lone surrogates.
+    // Keys can contain null characters and lone surrogates.
     // Store code points to preserve them.
-    let name: AttributeName = (0..length)
-        .map(|index| unsafe { ffi::PyUnicode_ReadChar(name, index) })
+    let key: Key = (0..length)
+        .map(|index| unsafe { ffi::PyUnicode_ReadChar(key, index) })
         .collect();
     let stack = get_py_stack();
     map_thread(|thread| {
-        if let Some(previous) =
-            DETECTOR.handle_attribute(thread, obj as Addr, &name, stack.clone(), kind)
+        if let Some(previous) = DETECTOR.handle_key(thread, obj as Addr, &key, stack.clone(), kind)
         {
             let mut race = Race::new(stack, kind, previous.stack().clone(), previous.kind());
-            race.attribute = Some(name);
+            race.key = Some(key);
             if let Err(error) = report_race_to_log(obj as Addr, race) {
                 eprintln!("failed to report race: {error}");
             }
@@ -720,19 +715,13 @@ fn handle_attribute(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyTSAN_HandleAttrRead(
-    obj: *const ffi::PyObject,
-    name: *mut ffi::PyObject,
-) -> c_int {
-    handle_attribute(obj, name, AccessKind::Read)
+pub extern "C" fn PyTSAN_HandleKeyRead(obj: *const ffi::PyObject, key: *mut ffi::PyObject) -> c_int {
+    handle_key(obj, key, AccessKind::Read)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyTSAN_HandleAttrWrite(
-    obj: *const ffi::PyObject,
-    name: *mut ffi::PyObject,
-) -> c_int {
-    handle_attribute(obj, name, AccessKind::Write)
+pub extern "C" fn PyTSAN_HandleKeyWrite(obj: *const ffi::PyObject, key: *mut ffi::PyObject) -> c_int {
+    handle_key(obj, key, AccessKind::Write)
 }
 
 #[cfg(test)]
@@ -786,25 +775,25 @@ mod tests {
         let x = vec![u32::from('x')];
         let y = vec![u32::from('y')];
         assert!(
-            rd.handle_attribute(&t0, 1, &x, vec![], AccessKind::Write)
+            rd.handle_key(&t0, 1, &x, vec![], AccessKind::Write)
                 .is_none()
         );
         assert!(
-            rd.handle_attribute(&t1, 2, &x, vec![], AccessKind::Read)
+            rd.handle_key(&t1, 2, &x, vec![], AccessKind::Read)
                 .is_none()
         );
         assert!(
-            rd.handle_attribute(&t1, 1, &y, vec![], AccessKind::Read)
+            rd.handle_key(&t1, 1, &y, vec![], AccessKind::Read)
                 .is_none()
         );
         assert!(rd.handle_read(&t1, 1, vec![]).is_none());
         assert!(matches!(
-            rd.handle_attribute(&t1, 1, &x, vec![], AccessKind::Read),
+            rd.handle_key(&t1, 1, &x, vec![], AccessKind::Read),
             Some(Access::Write(_))
         ));
         rd.remove_object(1);
         assert!(
-            rd.handle_attribute(&t1, 1, &x, vec![], AccessKind::Read)
+            rd.handle_key(&t1, 1, &x, vec![], AccessKind::Read)
                 .is_none()
         );
     }
@@ -821,12 +810,12 @@ mod tests {
                     if locked {
                         rd.handle_lock(&mut t0, 3);
                     }
-                    assert!(rd.handle_attribute(&t0, 1, &name, vec![], first).is_none());
+                    assert!(rd.handle_key(&t0, 1, &name, vec![], first).is_none());
                     if locked {
                         rd.handle_unlock(&mut t0, 3);
                         rd.handle_lock(&mut t1, 3);
                     }
-                    let race = rd.handle_attribute(&t1, 1, &name, vec![], second);
+                    let race = rd.handle_key(&t1, 1, &name, vec![], second);
                     assert_eq!(
                         race.is_some(),
                         !locked && (first == AccessKind::Write || second == AccessKind::Write)
@@ -841,7 +830,7 @@ mod tests {
         let mut buffer = Vec::new();
         let mut race = Race::new(vec![], AccessKind::Read, vec![], AccessKind::Write);
         for name in [vec![34, 92, 10, 0, 0xd800, 0x1f642], vec![u32::from('x')]] {
-            race.attribute = Some(name);
+            race.key = Some(name);
             report_race(0, race.clone(), &mut buffer).unwrap();
         }
         let output = String::from_utf8(buffer).unwrap();
@@ -1035,7 +1024,7 @@ mod tests {
     #[test]
     fn test_report_unique_races() {
         let race0 = Race {
-            attribute: None,
+            key: None,
             cur_stack: vec![
                 CallStackEntry {
                     filename: "test.py".to_string(),
@@ -1057,7 +1046,7 @@ mod tests {
             prev_access: AccessKind::Write,
         };
         let race1 = Race {
-            attribute: None,
+            key: None,
             cur_stack: vec![
                 CallStackEntry {
                     filename: crate::test_fixture("linecache_test.txt"),
