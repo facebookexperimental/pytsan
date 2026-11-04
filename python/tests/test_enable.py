@@ -9,9 +9,9 @@ import pytsan
 
 
 @unittest.skipUnless(
-    sys.version_info[:2] == (3, 14)
+    sys.version_info >= (3, 14)
     and bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
-    "requires Python 3.14 free-threaded build",
+    "requires Python 3.14+ free-threaded build",
 )
 class EnableTest(unittest.TestCase):
     def test_enable_after_thread_start(self) -> None:
