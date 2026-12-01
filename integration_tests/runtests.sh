@@ -29,7 +29,14 @@ log "Building package"
 maturin develop --manifest-path "${REPO_ROOT}/Cargo.toml"
 
 log "Running unit tests"
-python3 -m unittest discover -s python/tests
+for TEST in python/tests/test_*.py; do
+    log "Running ${TEST}"
+    if [[ "${TEST##*/}" == "test_lock_acquire_order.py" ]]; then
+        PYTHON_TLBC=0 python3 -m unittest discover -s python/tests -p "${TEST##*/}"
+    else
+        python3 -m unittest discover -s python/tests -p "${TEST##*/}"
+    fi
+done
 
 log "Running integration tests"
 for CHECK in "${TESTS_DIR}"/*.check; do

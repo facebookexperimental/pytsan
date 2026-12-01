@@ -64,8 +64,25 @@ static PyObject* name(PyObject* self, PyObject* const *args, Py_ssize_t nargs, P
 #define HOOK(method_name, hook_func) {(method_name), _PyCFunction_CAST(hook_func), (PyCFunction*) &(hook_func##_original)}
 #define ALIAS_HOOK(method_name, hook_func) {(method_name), _PyCFunction_CAST(hook_func), NULL}
 
-DEFINE_METH_KEYWORDS_HOOK(PyTSAN_lock_acquire, PyTSAN_HandleLock)
+#define DEFINE_LOCK_ACQUIRE_HOOK(name, release)                           \
+static PyCFunctionWithKeywords name##_original;                          \
+static PyObject* name(PyObject* self, PyObject* args, PyObject* kwds) {  \
+    PyObject* result = name##_original(self, args, kwds);                 \
+    if (result == Py_True && PyTSAN_HandleLock(self) < 0) {               \
+        PyObject* error = PyErr_GetRaisedException();                    \
+        PyObject* released = release##_original(self, NULL);            \
+        Py_XDECREF(released);                                            \
+        Py_DECREF(result);                                               \
+        PyErr_SetRaisedException(error);                                 \
+        return NULL;                                                     \
+    }                                                                    \
+    return result;                                                       \
+}
+
 DEFINE_METH_O_HOOK(PyTSAN_lock_release, PyTSAN_HandleUnlock)
+// install_hooks() captures the original acquire pointers at runtime.
+// NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
+DEFINE_LOCK_ACQUIRE_HOOK(PyTSAN_lock_acquire, PyTSAN_lock_release)
 
 static Hook lock_hooks[] = {
   HOOK("acquire", PyTSAN_lock_acquire),
@@ -76,8 +93,9 @@ static Hook lock_hooks[] = {
   ALIAS_HOOK("__exit__", PyTSAN_lock_release)
 };
 
-DEFINE_METH_KEYWORDS_HOOK(PyTSAN_rlock_acquire, PyTSAN_HandleLock)
 DEFINE_METH_O_HOOK(PyTSAN_rlock_release, PyTSAN_HandleUnlock)
+// NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
+DEFINE_LOCK_ACQUIRE_HOOK(PyTSAN_rlock_acquire, PyTSAN_rlock_release)
 
 static const Hook rlock_hooks[] = {
   HOOK("acquire", PyTSAN_rlock_acquire),
