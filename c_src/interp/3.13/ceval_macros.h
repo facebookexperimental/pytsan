@@ -1,3 +1,9 @@
+// Modifications Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
+//
+// Derived from CPython and licensed under the Python Software Foundation
+// License Version 2. See c_src/interp/LICENSE-CPython.
+
 // Macros and other things needed by ceval.c, and bytecodes.c
 
 /* Computed GOTOs, or

@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 // Hooks for the PyRefTracer API (Python 3.13+)
 // (https://docs.python.org/3/c-api/init.html#reference-tracing)
 

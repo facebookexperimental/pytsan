@@ -34,3 +34,10 @@ the version of Python being supported, but should roughly follow these steps:
 4. Add an `interp.c` file to `interp_dir` that implements the interpreter loop
    by including the generated file from (3) and provides `PyTSAN_InitInterp()`.
 5. Add the new `interp.c` to `build.rs`.
+
+## License
+
+The interpreter loops are derived from CPython. `bytecodes.c.h`,
+`ceval_macros.h`, `borrowed.c.h`, and the generated `generated_cases.c.h` and
+`opcode_targets.h` contain CPython code and are licensed under the Python
+Software Foundation License Version 2. See `LICENSE-CPython`.

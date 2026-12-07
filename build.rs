@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 use pyo3_build_config::PythonVersion;
 use std::fs;
 use std::path::Path;
