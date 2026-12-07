@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 set -o errexit
 set -o pipefail
 

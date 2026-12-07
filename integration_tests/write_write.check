@@ -1,6 +1,6 @@
 ; CHECK: WARNING: PyTSAN: write-write race on 0x{{[0-9a-f]+}} (list):
 ; CHECK: Current write:
-; CHECK-NEXT:   File '{{[^']+}}', line 8, in writer
+; CHECK-NEXT:   File '{{[^']+}}', line 10, in writer
 ; CHECK: Previous write:
-; CHECK-NEXT:   File '{{[^']+}}', line 8, in writer
+; CHECK-NEXT:   File '{{[^']+}}', line 10, in writer
 ; CHECK: ====================

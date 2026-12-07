@@ -73,3 +73,11 @@ operations.  It implements the algorithm described in [FastTrack: Efficient and
 Precise Dynamic Race
 Detection](https://users.soe.ucsc.edu/~cormac/papers/pldi09.pdf) to identify
 races.
+
+## License
+
+PyTSAN is MIT licensed, as found in the LICENSE file.
+
+Code in `c_src/interp/` that is derived from CPython is licensed under the
+Python Software Foundation License Version 2, as found in
+`c_src/interp/LICENSE-CPython`.

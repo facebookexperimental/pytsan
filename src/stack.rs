@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 use std::fmt;
 use std::io;
 use std::sync::OnceLock;

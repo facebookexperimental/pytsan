@@ -1,3 +1,5 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 from types import ModuleType
 
 from .attribute_helpers import attribute_races

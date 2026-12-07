@@ -1,4 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Portions Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
+//
+// Portions derived from CPython are licensed under the Python Software
+// Foundation License Version 2. See c_src/interp/LICENSE-CPython.
 
 #include <Python.h>
 

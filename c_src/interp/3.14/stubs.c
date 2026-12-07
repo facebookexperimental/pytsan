@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 #include "missing_symbols.h"
 
 #include "internal/pycore_backoff.h"

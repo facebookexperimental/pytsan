@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 use pyo3::prelude::*;
 use std::ffi::c_void;
 use std::pin::Pin;

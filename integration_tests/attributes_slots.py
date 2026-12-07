@@ -1,3 +1,5 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+
 from .attribute_helpers import Slotted, attribute_races
 
 

@@ -1,3 +1,5 @@
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::sync::OnceLock;
