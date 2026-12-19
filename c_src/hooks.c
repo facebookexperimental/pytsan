@@ -2,7 +2,6 @@
 
 #include "Python.h"
 
-#include "internal/pycore_pystate.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -250,6 +249,58 @@ static int install_attribute_builtins(void) {
     }
     return 0;
 }
+
+// `_queue.SimpleQueue` (used by `concurrent.futures.ThreadPoolExecutor` to hand
+// work to its workers). `put()` publishes everything the producer did before
+// it, and a successful `get()` acquires it. The queue is tracked as a single
+// object, so a `get()` also synchronizes with puts of items other than the one
+// it returned; that can hide races but does not report false ones.
+// NOLINTBEGIN(facebook-avoid-non-const-global-variables)
+static PyCFunctionFastWithKeywords PyTSAN_simplequeue_put_original;
+static PyCFunctionFastWithKeywords PyTSAN_simplequeue_put_nowait_original;
+static PyCMethod PyTSAN_simplequeue_get_original;
+static PyCMethod PyTSAN_simplequeue_get_nowait_original;
+// NOLINTEND(facebook-avoid-non-const-global-variables)
+
+#define DEFINE_QUEUE_PUT_HOOK(name)                                             \
+static PyObject* name(PyObject* self, PyObject* const* args, Py_ssize_t nargs,  \
+                      PyObject* kwnames) {                                      \
+    if (PyTSAN_HandleReleaseMerge(self) < 0) {                                  \
+        return NULL;                                                            \
+    }                                                                           \
+    return name##_original(self, args, nargs, kwnames);                         \
+}
+
+// The item has already been removed from the queue, so a failure to record
+// the acquire is reported as unraisable rather than dropping the item.
+#define DEFINE_QUEUE_GET_HOOK(name)                                             \
+static PyObject* name(PyObject* self, PyTypeObject* cls, PyObject* const* args, \
+                      size_t nargsf, PyObject* kwnames) {                       \
+    PyObject* res = name##_original(self, cls, args, nargsf, kwnames);          \
+    if (res != NULL && PyTSAN_HandleLock(self) < 0) {                           \
+        PyErr_WriteUnraisable(self);                                            \
+    }                                                                           \
+    return res;                                                                 \
+}
+
+DEFINE_QUEUE_PUT_HOOK(PyTSAN_simplequeue_put)
+DEFINE_QUEUE_PUT_HOOK(PyTSAN_simplequeue_put_nowait)
+DEFINE_QUEUE_GET_HOOK(PyTSAN_simplequeue_get)
+DEFINE_QUEUE_GET_HOOK(PyTSAN_simplequeue_get_nowait)
+
+static const Hook simplequeue_hooks[] = {
+  HOOK("put", PyTSAN_simplequeue_put),
+  HOOK("put_nowait", PyTSAN_simplequeue_put_nowait),
+  HOOK("get", PyTSAN_simplequeue_get),
+  HOOK("get_nowait", PyTSAN_simplequeue_get_nowait),
+};
+
+static const int simplequeue_hook_flags[] = {
+  METH_FASTCALL | METH_KEYWORDS,
+  METH_FASTCALL | METH_KEYWORDS,
+  METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
+  METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
+};
 
 // Thread start and join.
 //
@@ -503,6 +554,21 @@ static HookBinding* make_hook_binding(PyTypeObject* type, const Hook* hooks, siz
     return binding;
 }
 
+// The replacements above assume a calling convention, so refuse to install
+// them over methods with a different one.
+static int check_hook_flags(HookBinding* binding, const int* flags) {
+    for (size_t i = 0; i < binding->num_hooks; i++) {
+        PyMethodDef* def = binding->methods[i]->d_method;
+        int convention = def->ml_flags & ~(METH_CLASS | METH_STATIC | METH_COEXIST);
+        if (convention != flags[i]) {
+            PyErr_Format(PyExc_RuntimeError, "unsupported calling convention for %s",
+                         def->ml_name);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static void install_hooks(HookBinding* binding) {
     for (size_t i = 0; i < binding->num_hooks; i++) {
         PyMethodDescrObject* meth = binding->methods[i];
@@ -536,6 +602,9 @@ int PyTSAN_InitHooks() {
     HookBinding* dict_binding = NULL;
     HookBinding* list_binding = NULL;
     HookBinding* thread_handle_binding = NULL;
+    PyObject* queue_mod = NULL;
+    PyTypeObject* simplequeue_type = NULL;
+    HookBinding* simplequeue_binding = NULL;
     PyMethodDef* thread_function_defs[ARRAY_SIZE(thread_function_hooks)];
     int res = 0;
 
@@ -600,6 +669,30 @@ int PyTSAN_InitHooks() {
         goto done;
     }
 
+    queue_mod = PyImport_ImportModule("_queue");
+    if (queue_mod == NULL) {
+        res = -1;
+        goto done;
+    }
+
+    simplequeue_type = get_type(queue_mod, "_queue", "SimpleQueue");
+    if (simplequeue_type == NULL) {
+        res = -1;
+        goto done;
+    }
+
+    simplequeue_binding =
+        make_hook_binding(simplequeue_type, simplequeue_hooks, ARRAY_SIZE(simplequeue_hooks));
+    if (simplequeue_binding == NULL) {
+        res = -1;
+        goto done;
+    }
+
+    res = check_hook_flags(simplequeue_binding, simplequeue_hook_flags);
+    if (res < 0) {
+        goto done;
+    }
+
     res = install_attribute_builtins();
     if (res < 0) {
         goto done;
@@ -611,6 +704,7 @@ int PyTSAN_InitHooks() {
     install_hooks(dict_binding);
     install_hooks(list_binding);
     install_hooks(thread_handle_binding);
+    install_hooks(simplequeue_binding);
     install_function_hooks(
         thread_function_hooks, ARRAY_SIZE(thread_function_hooks), thread_function_defs);
 
@@ -623,5 +717,8 @@ done:
     free_hook_binding(dict_binding);
     free_hook_binding(list_binding);
     free_hook_binding(thread_handle_binding);
+    Py_XDECREF(queue_mod);
+    Py_XDECREF(simplequeue_type);
+    free_hook_binding(simplequeue_binding);
     return res;
 }
