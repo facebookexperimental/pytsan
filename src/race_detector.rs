@@ -710,11 +710,30 @@ pub extern "C" fn PyTSAN_HandleRead(obj: *const ffi::PyObject) -> c_int {
     0
 }
 
+// `_thread._local`, whose instances (including those of `threading.local`
+// subclasses) give every thread its own attributes.
+static THREAD_LOCAL_TYPE: OnceLock<Py<PyAny>> = OnceLock::new();
+
+pub fn init_thread_local_type(py: Python<'_>) -> PyResult<()> {
+    let local_type = py.import("_thread")?.getattr("_local")?;
+    let _ = THREAD_LOCAL_TYPE.set(local_type.unbind());
+    Ok(())
+}
+
+fn is_thread_local(obj: *const ffi::PyObject) -> bool {
+    THREAD_LOCAL_TYPE.get().is_some_and(|local_type| unsafe {
+        ffi::PyObject_TypeCheck(obj as *mut _, local_type.as_ptr() as *mut ffi::PyTypeObject) != 0
+    })
+}
+
 fn handle_attribute(
     obj: *const ffi::PyObject,
     name: *mut ffi::PyObject,
     kind: AccessKind,
 ) -> c_int {
+    if is_thread_local(obj) {
+        return 0;
+    }
     let Some(_guard) = HookGuard::enter() else {
         return 0;
     };
