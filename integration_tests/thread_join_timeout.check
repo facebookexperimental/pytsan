@@ -1,0 +1,7 @@
+; A join that times out does not synchronize with the thread.
+; CHECK: WARNING: PyTSAN: write-read race on 0x{{[0-9a-f]+}} (Shared):
+; CHECK: Current read:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in main
+; CHECK: Previous write:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in writer
+; CHECK: ====================
