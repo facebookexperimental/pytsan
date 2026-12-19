@@ -1,0 +1,10 @@
+; CHECK: WARNING: PyTSAN: write-write race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Key: "shared"
+; CHECK-NEXT: Current write:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in write
+; CHECK: WARNING: PyTSAN: {{(read-write|write-read)}} race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Key: "shared"
+; CHECK-NEXT: Current {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(read|write)}}
+; CHECK: Previous {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(read|write)}}

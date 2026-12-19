@@ -155,7 +155,7 @@ dummy_func(
 
             assert(_PyEval_BinaryOps[oparg]);
 
-            if (oparg == NB_SUBSCR && PyTSAN_HandleRead(lhs_o) < 0) {
+            if (PyTSAN_HandleBinaryOp(lhs_o, rhs_o, oparg) < 0) {
                 ERROR_NO_POP();
             }
 
@@ -206,7 +206,7 @@ dummy_func(
         override op(_STORE_SUBSCR, (v, container, sub --)) {
             /* container[sub] = v */
             PyObject *container_obj = PyStackRef_AsPyObjectBorrow(container);
-            int err = PyTSAN_HandleWrite(container_obj);
+            int err = PyTSAN_HandleSetItem(container_obj, PyStackRef_AsPyObjectBorrow(sub));
             if (!err) {
                 err = PyObject_SetItem(container_obj, PyStackRef_AsPyObjectBorrow(sub), PyStackRef_AsPyObjectBorrow(v));
             }
@@ -217,7 +217,7 @@ dummy_func(
         override inst(DELETE_SUBSCR, (container, sub --)) {
             /* del container[sub] */
             PyObject *container_obj = PyStackRef_AsPyObjectBorrow(container);
-            int err = PyTSAN_HandleWrite(container_obj);
+            int err = PyTSAN_HandleSetItem(container_obj, PyStackRef_AsPyObjectBorrow(sub));
             if (!err) {
                 err = PyObject_DelItem(container_obj, PyStackRef_AsPyObjectBorrow(sub));
             }
@@ -227,7 +227,7 @@ dummy_func(
 
         override op(_LOAD_GLOBAL, ( -- res[1])) {
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg>>1);
-            int tsan_err = PyTSAN_HandleRead(GLOBALS());
+            int tsan_err = PyTSAN_HandleKeyRead(GLOBALS(), name);
             ERROR_IF(tsan_err < 0);
             _PyEval_LoadGlobalStackRef(GLOBALS(), BUILTINS(), name, res);
             ERROR_IF(PyStackRef_IsNull(*res));
@@ -235,7 +235,7 @@ dummy_func(
 
         override inst(STORE_GLOBAL, (v --)) {
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
-            int err = PyTSAN_HandleWrite(GLOBALS());
+            int err = PyTSAN_HandleKeyWrite(GLOBALS(), name);
             if (!err) {
                 err = PyDict_SetItem(GLOBALS(), name, PyStackRef_AsPyObjectBorrow(v));
             }
@@ -245,7 +245,7 @@ dummy_func(
 
         override inst(DELETE_GLOBAL, (--)) {
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
-            int tsan_err = PyTSAN_HandleWrite(GLOBALS());
+            int tsan_err = PyTSAN_HandleKeyWrite(GLOBALS(), name);
             if (tsan_err < 0) {
                 ERROR_NO_POP();
             }
@@ -266,7 +266,7 @@ dummy_func(
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             PyObject *ns = LOCALS();
             // _PyEval_LoadName() reports the NULL namespace itself.
-            int tsan_err = ns == NULL ? 0 : PyTSAN_HandleRead(ns);
+            int tsan_err = ns == NULL ? 0 : PyTSAN_HandleGetItem(ns, name);
             ERROR_IF(tsan_err < 0);
             PyObject *v_o = _PyEval_LoadName(tstate, frame, name);
             ERROR_IF(v_o == NULL);
@@ -283,7 +283,7 @@ dummy_func(
                 PyStackRef_CLOSE(v);
                 ERROR_IF(true);
             }
-            err = PyTSAN_HandleWrite(ns);
+            err = PyTSAN_HandleSetItem(ns, name);
             if (!err) {
                 if (PyDict_CheckExact(ns)) {
                     err = PyDict_SetItem(ns, name, PyStackRef_AsPyObjectBorrow(v));
@@ -305,7 +305,7 @@ dummy_func(
                               "no locals when deleting %R", name);
                 ERROR_NO_POP();
             }
-            int tsan_err = PyTSAN_HandleWrite(ns);
+            int tsan_err = PyTSAN_HandleSetItem(ns, name);
             if (tsan_err < 0) {
                 ERROR_NO_POP();
             }
@@ -352,6 +352,51 @@ dummy_func(
                 ERROR_IF(true);
             }
             PyCell_SetTakeRef(cell, PyStackRef_AsPyObjectSteal(v));
+        }
+
+        override op(_COMPARE_OP, (left, right -- res)) {
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+
+            assert((oparg >> 5) <= Py_GE);
+            int tsan_err = PyTSAN_HandleCompare(left_o, right_o);
+            PyObject *res_o = tsan_err < 0 ? NULL : PyObject_RichCompare(left_o, right_o, oparg >> 5);
+            DECREF_INPUTS();
+            ERROR_IF(res_o == NULL);
+            if (oparg & 16) {
+                int res_bool = PyObject_IsTrue(res_o);
+                Py_DECREF(res_o);
+                ERROR_IF(res_bool < 0);
+                res = res_bool ? PyStackRef_True : PyStackRef_False;
+            }
+            else {
+                res = PyStackRef_FromPyObjectSteal(res_o);
+            }
+        }
+
+        override op(_CONTAINS_OP, (left, right -- b)) {
+            PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
+            PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
+
+            int res = PyTSAN_HandleContains(right_o, left_o);
+            if (res >= 0) {
+                res = PySequence_Contains(right_o, left_o);
+            }
+            DECREF_INPUTS();
+            ERROR_IF(res < 0);
+            b = (res ^ oparg) ? PyStackRef_True : PyStackRef_False;
+        }
+
+        override inst(GET_ITER, (iterable -- iter)) {
+            #ifdef Py_STATS
+            _Py_GatherStats_GetIter(iterable);
+            #endif
+            /* before: [obj]; after [getiter(obj)] */
+            PyObject *iterable_o = PyStackRef_AsPyObjectBorrow(iterable);
+            PyObject *iter_o = PyTSAN_HandleGetIter(iterable_o) < 0 ? NULL : PyObject_GetIter(iterable_o);
+            PyStackRef_CLOSE(iterable);
+            ERROR_IF(iter_o == NULL);
+            iter = PyStackRef_FromPyObjectSteal(iter_o);
         }
 
         override op(_LOAD_ATTR, (owner -- attr, self_or_null[oparg&1])) {

@@ -1,0 +1,2 @@
+; Threads that use different keys of a dict, or different module globals, do not race.
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} ({{(dict|globals of [^)]+)}}):

@@ -1,0 +1,7 @@
+; A failed non-blocking acquire does not synchronize with the lock's last release.
+; CHECK: WARNING: PyTSAN: write-read race on 0x{{[0-9a-f]+}} (Shared):
+; CHECK: Current read:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in prober
+; CHECK: Previous write:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in holder
+; CHECK: ====================

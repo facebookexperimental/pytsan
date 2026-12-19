@@ -84,6 +84,10 @@ fn initialize(py: Python, options: &Options) -> PyResult<()> {
         if let Some(ref strip_prefix) = options.strip_prefix {
             stack::init_strip_prefixes(strip_prefix);
         }
+        if let Err(err) = race_detector::init_thread_local_type(py) {
+            err.restore(py);
+            return false;
+        }
         unsafe {
             if PyTSAN_InitTSS() < 0 {
                 return false;

@@ -58,7 +58,7 @@
                 PyObject *lhs_o = PyStackRef_AsPyObjectBorrow(lhs);
                 PyObject *rhs_o = PyStackRef_AsPyObjectBorrow(rhs);
                 assert(_PyEval_BinaryOps[oparg]);
-                if (oparg == NB_SUBSCR && PyTSAN_HandleRead(lhs_o) < 0) {
+                if (PyTSAN_HandleBinaryOp(lhs_o, rhs_o, oparg) < 0) {
                     JUMP_TO_LABEL(error);
                 }
                 _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -4771,7 +4771,8 @@
                 PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
                 assert((oparg >> 5) <= Py_GE);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
-                PyObject *res_o = PyObject_RichCompare(left_o, right_o, oparg >> 5);
+                int tsan_err = PyTSAN_HandleCompare(left_o, right_o);
+                PyObject *res_o = tsan_err < 0 ? NULL : PyObject_RichCompare(left_o, right_o, oparg >> 5);
                 _PyStackRef tmp = right;
                 right = PyStackRef_NULL;
                 stack_pointer[-1] = right;
@@ -5024,7 +5025,14 @@
                 PyObject *left_o = PyStackRef_AsPyObjectBorrow(left);
                 PyObject *right_o = PyStackRef_AsPyObjectBorrow(right);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
-                int res = PySequence_Contains(right_o, left_o);
+                int res = PyTSAN_HandleContains(right_o, left_o);
+                stack_pointer = _PyFrame_GetStackPointer(frame);
+                if (res >= 0) {
+                    _PyFrame_SetStackPointer(frame, stack_pointer);
+                    res = PySequence_Contains(right_o, left_o);
+                    stack_pointer = _PyFrame_GetStackPointer(frame);
+                }
+                _PyFrame_SetStackPointer(frame, stack_pointer);
                 _PyStackRef tmp = right;
                 right = PyStackRef_NULL;
                 stack_pointer[-1] = right;
@@ -5329,7 +5337,7 @@
             INSTRUCTION_STATS(DELETE_GLOBAL);
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            int tsan_err = PyTSAN_HandleWrite(GLOBALS());
+            int tsan_err = PyTSAN_HandleKeyWrite(GLOBALS(), name);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (tsan_err < 0) {
                 JUMP_TO_LABEL(error);
@@ -5369,7 +5377,7 @@
                 JUMP_TO_LABEL(error);
             }
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            int tsan_err = PyTSAN_HandleWrite(ns);
+            int tsan_err = PyTSAN_HandleSetItem(ns, name);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (tsan_err < 0) {
                 JUMP_TO_LABEL(error);
@@ -5402,7 +5410,7 @@
             container = stack_pointer[-2];
             PyObject *container_obj = PyStackRef_AsPyObjectBorrow(container);
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            int err = PyTSAN_HandleWrite(container_obj);
+            int err = PyTSAN_HandleSetItem(container_obj, PyStackRef_AsPyObjectBorrow(sub));
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (!err) {
                 _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -6251,8 +6259,10 @@
             _Py_GatherStats_GetIter(iterable);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             #endif
+
+            PyObject *iterable_o = PyStackRef_AsPyObjectBorrow(iterable);
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            PyObject *iter_o = PyObject_GetIter(PyStackRef_AsPyObjectBorrow(iterable));
+            PyObject *iter_o = PyTSAN_HandleGetIter(iterable_o) < 0 ? NULL : PyObject_GetIter(iterable_o);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             stack_pointer += -1;
             assert(WITHIN_STACK_BOUNDS());
@@ -9411,7 +9421,7 @@
                 res = &stack_pointer[0];
                 PyObject *name = GETITEM(FRAME_CO_NAMES, oparg>>1);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
-                int tsan_err = PyTSAN_HandleRead(GLOBALS());
+                int tsan_err = PyTSAN_HandleKeyRead(GLOBALS(), name);
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 if (tsan_err < 0) {
                     JUMP_TO_LABEL(error);
@@ -9618,7 +9628,7 @@
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             PyObject *ns = LOCALS();
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            int tsan_err = ns == NULL ? 0 : PyTSAN_HandleRead(ns);
+            int tsan_err = ns == NULL ? 0 : PyTSAN_HandleGetItem(ns, name);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (tsan_err < 0) {
                 JUMP_TO_LABEL(error);
@@ -11439,7 +11449,7 @@
             v = stack_pointer[-1];
             PyObject *name = GETITEM(FRAME_CO_NAMES, oparg);
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            int err = PyTSAN_HandleWrite(GLOBALS());
+            int err = PyTSAN_HandleKeyWrite(GLOBALS(), name);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (!err) {
                 _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -11483,7 +11493,7 @@
                 JUMP_TO_LABEL(error);
             }
             _PyFrame_SetStackPointer(frame, stack_pointer);
-            err = PyTSAN_HandleWrite(ns);
+            err = PyTSAN_HandleSetItem(ns, name);
             stack_pointer = _PyFrame_GetStackPointer(frame);
             if (!err) {
                 if (PyDict_CheckExact(ns)) {
@@ -11613,7 +11623,7 @@
                 v = stack_pointer[-3];
                 PyObject *container_obj = PyStackRef_AsPyObjectBorrow(container);
                 _PyFrame_SetStackPointer(frame, stack_pointer);
-                int err = PyTSAN_HandleWrite(container_obj);
+                int err = PyTSAN_HandleSetItem(container_obj, PyStackRef_AsPyObjectBorrow(sub));
                 stack_pointer = _PyFrame_GetStackPointer(frame);
                 if (!err) {
                     _PyFrame_SetStackPointer(frame, stack_pointer);

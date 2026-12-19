@@ -22,7 +22,7 @@ def writer():
 
 
 def dict_pop():
-    DICT.pop("foo")
+    DICT.pop("bar")
 
 
 def dict_popitem():
@@ -38,12 +38,12 @@ def dict_update():
 
 
 def dict_setdefault():
-    DICT.setdefault("foo", "bar")
+    DICT.setdefault("bar", "baz")
 
 
 def dict_get():
     try:
-        DICT.get("foo")
+        DICT.get("bar")
     except KeyError:
         pass
 
@@ -65,12 +65,12 @@ def dict_values():
 
 
 def dict_contains():
-    DICT.__contains__("foo")
+    DICT.__contains__("bar")
 
 
 def dict_getitem():
     try:
-        DICT.__getitem__("foo")
+        DICT.__getitem__("bar")
     except KeyError:
         pass
 
