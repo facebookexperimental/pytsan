@@ -99,9 +99,28 @@ DEFINE_METH_O_HOOK(PyTSAN_rlock_release, PyTSAN_HandleUnlock)
 // NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
 DEFINE_LOCK_ACQUIRE_HOOK(PyTSAN_rlock_acquire, PyTSAN_rlock_release)
 
+// `threading.Condition.wait()` releases and reacquires an RLock through these
+// instead of `release()` and `acquire()`.
+DEFINE_METH_O_HOOK(PyTSAN_rlock_release_save, PyTSAN_HandleUnlock)
+
+static PyCFunction PyTSAN_rlock_acquire_restore_original;
+static PyObject* PyTSAN_rlock_acquire_restore(PyObject* self, PyObject* args) {
+    PyObject* res = PyTSAN_rlock_acquire_restore_original(self, args);
+    if (res != NULL && PyTSAN_HandleLock(self) < 0) {
+        Py_DECREF(res);
+        PyObject* exc = PyErr_GetRaisedException();
+        Py_XDECREF(PyTSAN_rlock_release_save_original(self, NULL));
+        PyErr_SetRaisedException(exc);
+        return NULL;
+    }
+    return res;
+}
+
 static const Hook rlock_hooks[] = {
   HOOK("acquire", PyTSAN_rlock_acquire),
   HOOK("release", PyTSAN_rlock_release),
+  HOOK("_release_save", PyTSAN_rlock_release_save),
+  HOOK("_acquire_restore", PyTSAN_rlock_acquire_restore),
   ALIAS_HOOK("__enter__", PyTSAN_rlock_acquire),
   ALIAS_HOOK("__exit__", PyTSAN_rlock_release)
 };
@@ -232,6 +251,207 @@ static int install_attribute_builtins(void) {
     return 0;
 }
 
+// Thread start and join.
+//
+// The parent records a release on a per-thread token before the thread
+// starts, and the new thread acquires it before running its function. A
+// joinable thread releases its `_ThreadHandle` after its function returns, and
+// a parent that observes the thread as done (`join()` or `is_done()`) acquires
+// it.
+//
+// The thread function is wrapped in a builtin whose self is the token: a
+// `(function, handle)` tuple, where `handle` is None for threads that cannot be
+// joined. The token stays alive until the thread finishes.
+// NOLINTBEGIN(facebook-avoid-non-const-global-variables)
+static PyTypeObject* thread_handle_type;
+// NOLINTEND(facebook-avoid-non-const-global-variables)
+
+static PyObject* PyTSAN_thread_entry(PyObject* token, PyObject* args, PyObject* kwargs) {
+    PyObject* func = PyTuple_GET_ITEM(token, 0);
+    PyObject* handle = PyTuple_GET_ITEM(token, 1);
+    if (PyTSAN_HandleLock(token) < 0) {
+        return NULL;
+    }
+    PyObject* res = PyObject_Call(func, args, kwargs);
+    if (handle == Py_None) {
+        return res;
+    }
+    PyObject* exc = PyErr_GetRaisedException();
+    int err = PyTSAN_HandleUnlock(handle);
+    if (exc != NULL) {
+        PyErr_SetRaisedException(exc);
+    } else if (err < 0) {
+        Py_CLEAR(res);
+    }
+    return res;
+}
+
+static PyMethodDef thread_entry_def = {
+    "pytsan_thread_entry",
+    _PyCFunction_CAST(PyTSAN_thread_entry),
+    METH_VARARGS | METH_KEYWORDS,
+    NULL,
+};
+
+// Return a new builtin that runs func as the body of a new thread and record
+// the parent's side of the start edge.
+static PyObject* make_thread_entry(PyObject* func, PyObject* handle) {
+    PyObject* token = PyTuple_Pack(2, func, handle);
+    if (token == NULL) {
+        return NULL;
+    }
+    PyObject* entry = PyCFunction_New(&thread_entry_def, token);
+    if (entry != NULL && PyTSAN_HandleUnlock(token) < 0) {
+        Py_CLEAR(entry);
+    }
+    Py_DECREF(token);
+    return entry;
+}
+
+static PyCFunction PyTSAN_start_new_thread_original;
+static PyObject* PyTSAN_start_new_thread(PyObject* module, PyObject* args) {
+    if (!PyTuple_Check(args) || PyTuple_GET_SIZE(args) < 2 || PyTuple_GET_SIZE(args) > 3 ||
+        !PyCallable_Check(PyTuple_GET_ITEM(args, 0))) {
+        // Let the original report the error.
+        return PyTSAN_start_new_thread_original(module, args);
+    }
+    PyObject* entry = make_thread_entry(PyTuple_GET_ITEM(args, 0), Py_None);
+    if (entry == NULL) {
+        return NULL;
+    }
+    Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+    PyObject* new_args = PyTuple_New(nargs);
+    if (new_args == NULL) {
+        Py_DECREF(entry);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(new_args, 0, entry);
+    for (Py_ssize_t i = 1; i < nargs; i++) {
+        PyTuple_SET_ITEM(new_args, i, Py_NewRef(PyTuple_GET_ITEM(args, i)));
+    }
+    PyObject* res = PyTSAN_start_new_thread_original(module, new_args);
+    Py_DECREF(new_args);
+    return res;
+}
+
+static PyCFunctionWithKeywords PyTSAN_start_joinable_thread_original;
+static PyObject* PyTSAN_start_joinable_thread(PyObject* module, PyObject* args, PyObject* kwds) {
+    static char* keywords[] = {"function", "handle", "daemon", NULL};
+    PyObject* func = NULL;
+    PyObject* handle = NULL;
+    PyObject* daemon = NULL;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|OO:start_joinable_thread", keywords,
+                                     &func, &handle, &daemon) ||
+        !PyCallable_Check(func)) {
+        // Let the original report the error.
+        PyErr_Clear();
+        return PyTSAN_start_joinable_thread_original(module, args, kwds);
+    }
+    // Create the handle up front so the new thread can release it.
+    if (handle == NULL || handle == Py_None) {
+        handle = PyObject_CallNoArgs((PyObject*)thread_handle_type);
+        if (handle == NULL) {
+            return NULL;
+        }
+    } else {
+        Py_INCREF(handle);
+    }
+    PyObject* res = NULL;
+    PyObject* new_args = NULL;
+    PyObject* new_kwds = NULL;
+    PyObject* entry = make_thread_entry(func, handle);
+    if (entry == NULL) {
+        goto done;
+    }
+    new_args = PyTuple_Pack(1, entry);
+    new_kwds = daemon == NULL ? Py_BuildValue("{sO}", "handle", handle)
+                              : Py_BuildValue("{sOsO}", "handle", handle, "daemon", daemon);
+    if (new_args == NULL || new_kwds == NULL) {
+        goto done;
+    }
+    res = PyTSAN_start_joinable_thread_original(module, new_args, new_kwds);
+done:
+    Py_XDECREF(new_kwds);
+    Py_XDECREF(new_args);
+    Py_XDECREF(entry);
+    Py_DECREF(handle);
+    return res;
+}
+
+static PyCFunction PyTSAN_thread_handle_is_done_original;
+static PyObject* PyTSAN_thread_handle_is_done(PyObject* self, PyObject* unused) {
+    PyObject* res = PyTSAN_thread_handle_is_done_original(self, unused);
+    if (res == Py_True && PyTSAN_HandleLock(self) < 0) {
+        Py_CLEAR(res);
+    }
+    return res;
+}
+
+// join() returns without the thread finishing when it times out.
+static PyCFunction PyTSAN_thread_handle_join_original;
+static PyObject* PyTSAN_thread_handle_join(PyObject* self, PyObject* args) {
+    PyObject* res = PyTSAN_thread_handle_join_original(self, args);
+    if (res == NULL) {
+        return NULL;
+    }
+    PyObject* done = PyTSAN_thread_handle_is_done(self, NULL);
+    if (done == NULL) {
+        Py_DECREF(res);
+        return NULL;
+    }
+    Py_DECREF(done);
+    return res;
+}
+
+static const Hook thread_handle_hooks[] = {
+  HOOK("join", PyTSAN_thread_handle_join),
+  HOOK("is_done", PyTSAN_thread_handle_is_done),
+};
+
+typedef struct {
+    const char* name;
+    PyCFunction replacement;
+    PyCFunction* original;
+} FunctionHook;
+
+static const FunctionHook thread_function_hooks[] = {
+  {"start_new_thread", PyTSAN_start_new_thread, &PyTSAN_start_new_thread_original},
+  {"start_new", PyTSAN_start_new_thread, NULL},
+  {"start_joinable_thread", _PyCFunction_CAST(PyTSAN_start_joinable_thread),
+   (PyCFunction*)&PyTSAN_start_joinable_thread_original},
+};
+
+// Look up every hooked function before installing any of them, so a failure
+// leaves the module untouched.
+static int get_function_hooks(PyObject* mod, const FunctionHook* hooks, size_t num_hooks,
+                              PyMethodDef** defs) {
+    for (size_t i = 0; i < num_hooks; i++) {
+        PyObject* func = PyObject_GetAttrString(mod, hooks[i].name);
+        if (func == NULL) {
+            return -1;
+        }
+        if (!PyCFunction_Check(func)) {
+            PyErr_Format(PyExc_TypeError, "%s is a %.100s not a builtin function",
+                         hooks[i].name, Py_TYPE(func)->tp_name);
+            Py_DECREF(func);
+            return -1;
+        }
+        // The definition is static and outlives the function object.
+        defs[i] = ((PyCFunctionObject*)func)->m_ml;
+        Py_DECREF(func);
+    }
+    return 0;
+}
+
+static void install_function_hooks(const FunctionHook* hooks, size_t num_hooks, PyMethodDef** defs) {
+    for (size_t i = 0; i < num_hooks; i++) {
+        if (hooks[i].original != NULL) {
+            *hooks[i].original = defs[i]->ml_meth;
+        }
+        defs[i]->ml_meth = hooks[i].replacement;
+    }
+}
+
 typedef struct {
     const Hook* hooks;
     size_t num_hooks;
@@ -315,6 +535,8 @@ int PyTSAN_InitHooks() {
     HookBinding* rlock_binding = NULL;
     HookBinding* dict_binding = NULL;
     HookBinding* list_binding = NULL;
+    HookBinding* thread_handle_binding = NULL;
+    PyMethodDef* thread_function_defs[ARRAY_SIZE(thread_function_hooks)];
     int res = 0;
 
     mod = PyImport_ImportModule("_thread");
@@ -359,6 +581,25 @@ int PyTSAN_InitHooks() {
         goto done;
     }
 
+    thread_handle_type = get_type(mod, "_thread", "_ThreadHandle");
+    if (thread_handle_type == NULL) {
+        res = -1;
+        goto done;
+    }
+
+    thread_handle_binding = make_hook_binding(
+        thread_handle_type, thread_handle_hooks, ARRAY_SIZE(thread_handle_hooks));
+    if (thread_handle_binding == NULL) {
+        res = -1;
+        goto done;
+    }
+
+    res = get_function_hooks(
+        mod, thread_function_hooks, ARRAY_SIZE(thread_function_hooks), thread_function_defs);
+    if (res < 0) {
+        goto done;
+    }
+
     res = install_attribute_builtins();
     if (res < 0) {
         goto done;
@@ -369,6 +610,9 @@ int PyTSAN_InitHooks() {
     install_hooks(rlock_binding);
     install_hooks(dict_binding);
     install_hooks(list_binding);
+    install_hooks(thread_handle_binding);
+    install_function_hooks(
+        thread_function_hooks, ARRAY_SIZE(thread_function_hooks), thread_function_defs);
 
 done:
     Py_XDECREF(mod);
@@ -378,5 +622,6 @@ done:
     free_hook_binding(rlock_binding);
     free_hook_binding(dict_binding);
     free_hook_binding(list_binding);
+    free_hook_binding(thread_handle_binding);
     return res;
 }
