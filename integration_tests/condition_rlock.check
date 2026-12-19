@@ -1,0 +1,2 @@
+; `Condition.wait()` on the default RLock must release and reacquire the lock.
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} (Protected):

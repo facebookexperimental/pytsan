@@ -1,0 +1,3 @@
+; Items put on a SimpleQueue are ordered before the get that returns them,
+; including ThreadPoolExecutor's hand-off of work items to an idle worker.
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} ({{(Protected|_WorkItem)}}):
