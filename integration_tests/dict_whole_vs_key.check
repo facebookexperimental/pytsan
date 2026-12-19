@@ -1,0 +1,35 @@
+; Whole-dict operations race with single-key operations on any key. These
+; reports name no key.
+; CHECK: WARNING: PyTSAN: {{(read-write|write-read)}} race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Current {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(iterate|insert)}}
+; CHECK: Previous {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(iterate|insert)}}
+; CHECK: WARNING: PyTSAN: {{(read-write|write-read)}} race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Current {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(iterate_items|pop)}}
+; CHECK: Previous {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(iterate_items|pop)}}
+; CHECK: WARNING: PyTSAN: {{(read-write|write-read)}} race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Current {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(clear|get)}}
+; CHECK: Previous {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(clear|get)}}
+; CHECK: WARNING: PyTSAN: {{(read-write|write-read)}} race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Current {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(length|insert)}}
+; CHECK: Previous {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(length|insert)}}
+; CHECK: WARNING: PyTSAN: {{(read-write|write-read)}} race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Current {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(compare|delete)}}
+; CHECK: Previous {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(compare|delete)}}
+; CHECK: WARNING: PyTSAN: {{(read-write|write-read)}} race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Current {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(update|read)}}
+; CHECK: Previous {{(read|write)}}:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in {{(update|read)}}
+; Whole-dict reads do not race with single-key reads. That phase runs last, so
+; nothing may follow.
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} (dict):

@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "opcode.h"
+#include "internal/pycore_dict.h"
+
 #include "pytsan.h"
 
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
@@ -124,11 +127,37 @@ static const Hook rlock_hooks[] = {
   ALIAS_HOOK("__exit__", PyTSAN_rlock_release)
 };
 
+// Dict hooks
+//
+// Methods that take a key access only that key's entry. The others access the
+// whole dict.
+#define DEFINE_METH_O_KEY_HOOK(name, hook_func)                          \
+static PyCFunction name##_original;                                      \
+static PyObject* name(PyObject* self, PyObject* key) {                   \
+    if (hook_func(self, key)) {                                          \
+        return NULL;                                                     \
+    }                                                                    \
+    return name##_original(self, key);                                   \
+}
+
+// Without a key the original raises, and the call is recorded on the whole
+// dict as before.
+#define DEFINE_METH_FASTCALL_KEY_HOOK(name, key_hook_func, hook_func)                  \
+static PyCFunctionFast name##_original;                                                \
+static PyObject* name(PyObject* self, PyObject* const *args, Py_ssize_t nargs) {       \
+    if (nargs > 0 && args != NULL ? key_hook_func(self, args[0]) : hook_func(self)) {  \
+        return NULL;                                                                   \
+    }                                                                                  \
+    return name##_original(self, args, nargs);                                         \
+}
+
+// The originals are captured at runtime when hooks are installed.
+// NOLINTBEGIN(facebook-avoid-non-const-global-variables)
 // Dict hooks - Read operations
-DEFINE_METH_O_HOOK(PyTSAN_dict___contains__, PyTSAN_HandleRead)
-DEFINE_METH_O_HOOK(PyTSAN_dict___getitem__, PyTSAN_HandleRead)
+DEFINE_METH_O_KEY_HOOK(PyTSAN_dict___contains__, PyTSAN_HandleKeyRead)
+DEFINE_METH_O_KEY_HOOK(PyTSAN_dict___getitem__, PyTSAN_HandleKeyRead)
 DEFINE_METH_NOARGS_HOOK(PyTSAN_dict___sizeof__, PyTSAN_HandleRead)
-DEFINE_METH_FASTCALL_HOOK(PyTSAN_dict_get, PyTSAN_HandleRead)
+DEFINE_METH_FASTCALL_KEY_HOOK(PyTSAN_dict_get, PyTSAN_HandleKeyRead, PyTSAN_HandleRead)
 DEFINE_METH_NOARGS_HOOK(PyTSAN_dict_keys, PyTSAN_HandleRead)
 DEFINE_METH_NOARGS_HOOK(PyTSAN_dict_items, PyTSAN_HandleRead)
 DEFINE_METH_NOARGS_HOOK(PyTSAN_dict_values, PyTSAN_HandleRead)
@@ -138,9 +167,10 @@ DEFINE_METH_NOARGS_HOOK(PyTSAN_dict___reversed__, PyTSAN_HandleRead)
 // Dict hooks - Write operations
 DEFINE_METH_NOARGS_HOOK(PyTSAN_dict_clear, PyTSAN_HandleWrite)
 DEFINE_METH_KEYWORDS_HOOK(PyTSAN_dict_update, PyTSAN_HandleWrite)
-DEFINE_METH_FASTCALL_HOOK(PyTSAN_dict_setdefault, PyTSAN_HandleWrite)
-DEFINE_METH_FASTCALL_HOOK(PyTSAN_dict_pop, PyTSAN_HandleWrite)
+DEFINE_METH_FASTCALL_KEY_HOOK(PyTSAN_dict_setdefault, PyTSAN_HandleKeyWrite, PyTSAN_HandleWrite)
+DEFINE_METH_FASTCALL_KEY_HOOK(PyTSAN_dict_pop, PyTSAN_HandleKeyWrite, PyTSAN_HandleWrite)
 DEFINE_METH_NOARGS_HOOK(PyTSAN_dict_popitem, PyTSAN_HandleWrite)
+// NOLINTEND(facebook-avoid-non-const-global-variables)
 
 static const Hook dict_hooks[] = {
   // Reads
@@ -157,11 +187,142 @@ static const Hook dict_hooks[] = {
   HOOK("clear", PyTSAN_dict_clear),
   HOOK("update", PyTSAN_dict_update),
   // Technically this is a conditional write, but treat it conservatively as
-  // always writing to the dictionary.
+  // always writing to the key.
   HOOK("setdefault", PyTSAN_dict_setdefault),
   HOOK("pop", PyTSAN_dict_pop),
   HOOK("popitem", PyTSAN_dict_popitem),
 };
+
+// Dict accesses from the interpreter loop and builtins.
+//
+// An operation on one key of a dict touches only that key's entry when it runs
+// dict's own implementation. A subclass that overrides the operation can map
+// keys to entries arbitrarily, so it is tracked on the whole dict.
+
+// Keys are tracked by hash, which is computed only when no Python code can
+// run: for str, int (and bool), float, bytes, frozenset, None, objects hashed
+// by identity, and tuples of these. Two keys can refer to the same entry only
+// if their hashes are equal, so this can conflate distinct keys but never
+// separates equal ones. Other keys are tracked on the whole dict.
+#define MAX_KEY_HASH_DEPTH 8
+
+static bool has_builtin_hash(PyObject* key, int depth) {
+    hashfunc hash = Py_TYPE(key)->tp_hash;
+    if (hash == PyUnicode_Type.tp_hash || hash == PyLong_Type.tp_hash ||
+        hash == PyFloat_Type.tp_hash || hash == PyBytes_Type.tp_hash ||
+        hash == PyFrozenSet_Type.tp_hash || hash == Py_TYPE(Py_None)->tp_hash ||
+        hash == PyBaseObject_Type.tp_hash || hash == PyType_Type.tp_hash) {
+        return true;
+    }
+    if (!PyTuple_CheckExact(key) || depth >= MAX_KEY_HASH_DEPTH) {
+        return false;
+    }
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(key); i++) {
+        PyObject* item = PyTuple_GetItem(key, i);
+        if (item == NULL || !has_builtin_hash(item, depth + 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int PyTSAN_KeyHash(PyObject* key, Py_hash_t* hash) {
+    if (hash == NULL || !has_builtin_hash(key, 0)) {
+        return 0;
+    }
+    *hash = PyObject_Hash(key);
+    if (*hash == -1) {
+        PyErr_Clear();
+        return 0;
+    }
+    return 1;
+}
+
+static PyObject* view_dict(PyObject* obj) {
+    _PyDictViewObject* view = (_PyDictViewObject*)obj;
+    if (view != NULL && (PyDictKeys_Check(obj) || PyDictValues_Check(obj) || PyDictItems_Check(obj))) {
+        return (PyObject*)view->dv_dict;
+    }
+    return NULL;
+}
+
+// Record a read of the whole dict if obj is a dict or a view of one.
+static int read_whole_dict(PyObject* obj) {
+    if (PyDict_Check(obj)) {
+        return PyTSAN_HandleRead(obj);
+    }
+    PyObject* dict = view_dict(obj);
+    return dict == NULL ? 0 : PyTSAN_HandleRead(dict);
+}
+
+int PyTSAN_HandleGetItem(PyObject* container, PyObject* key) {
+    if (PyDict_Check(container) &&
+        Py_TYPE(container)->tp_as_mapping->mp_subscript == PyDict_Type.tp_as_mapping->mp_subscript) {
+        return PyTSAN_HandleKeyRead(container, key);
+    }
+    return PyTSAN_HandleRead(container);
+}
+
+int PyTSAN_HandleSetItem(PyObject* container, PyObject* key) {
+    if (PyDict_Check(container) &&
+        Py_TYPE(container)->tp_as_mapping->mp_ass_subscript ==
+            PyDict_Type.tp_as_mapping->mp_ass_subscript) {
+        return PyTSAN_HandleKeyWrite(container, key);
+    }
+    return PyTSAN_HandleWrite(container);
+}
+
+// Containers other than dicts and their key views are not tracked.
+int PyTSAN_HandleContains(PyObject* container, PyObject* key) {
+    if (PyDict_Check(container) &&
+        Py_TYPE(container)->tp_as_sequence->sq_contains == PyDict_Type.tp_as_sequence->sq_contains) {
+        return PyTSAN_HandleKeyRead(container, key);
+    }
+    if (PyDictKeys_Check(container)) {
+        PyObject* dict = view_dict(container);
+        return dict == NULL ? 0 : PyTSAN_HandleKeyRead(dict, key);
+    }
+    return 0;
+}
+
+int PyTSAN_HandleGetIter(PyObject* iterable) {
+    return read_whole_dict(iterable);
+}
+
+int PyTSAN_HandleCompare(PyObject* left, PyObject* right) {
+    if (read_whole_dict(left) < 0) {
+        return -1;
+    }
+    return read_whole_dict(right);
+}
+
+int PyTSAN_HandleBinaryOp(PyObject* lhs, PyObject* rhs, int op) {
+    switch (op) {
+#ifdef NB_SUBSCR
+    case NB_SUBSCR:
+        return PyTSAN_HandleGetItem(lhs, rhs);
+#endif
+    // Dicts (`|`, `|=`) and their views (set operations) read every entry.
+    case NB_OR:
+    case NB_AND:
+    case NB_SUBTRACT:
+    case NB_XOR:
+    case NB_INPLACE_OR:
+    case NB_INPLACE_AND:
+    case NB_INPLACE_SUBTRACT:
+    case NB_INPLACE_XOR: {
+        // `d |= other` updates d.
+        int err = op == NB_INPLACE_OR && PyDict_Check(lhs) ? PyTSAN_HandleWrite(lhs)
+                                                            : read_whole_dict(lhs);
+        if (err < 0) {
+            return -1;
+        }
+        return read_whole_dict(rhs);
+    }
+    default:
+        return 0;
+    }
+}
 
 // List hooks - Read operations
 DEFINE_METH_O_HOOK(PyTSAN_list___getitem__, PyTSAN_HandleRead)
@@ -220,16 +381,28 @@ DEFINE_ATTRIBUTE_BUILTIN(getattr, 2, 3, PyTSAN_HandleAttrRead)
 DEFINE_ATTRIBUTE_BUILTIN(hasattr, 2, 2, PyTSAN_HandleAttrRead)
 DEFINE_ATTRIBUTE_BUILTIN(setattr, 3, 3, PyTSAN_HandleAttrWrite)
 DEFINE_ATTRIBUTE_BUILTIN(delattr, 2, 2, PyTSAN_HandleAttrWrite)
+
+// `len(d)` reads the whole dict.
+static vectorcallfunc len_vectorcall_original;
+static PyObject* len_vectorcall(
+    PyObject* callable, PyObject* const* args, size_t nargsf, PyObject* kwnames) {
+    if ((kwnames == NULL || PyTuple_GET_SIZE(kwnames) == 0) && PyVectorcall_NARGS(nargsf) == 1 &&
+        args != NULL && read_whole_dict(args[0]) < 0) {
+        return NULL;
+    }
+    return len_vectorcall_original(callable, args, nargsf, kwnames);
+}
 // NOLINTEND(facebook-avoid-non-const-global-variables)
 
-static int install_attribute_builtins(void) {
-    const char* names[] = {"getattr", "hasattr", "setattr", "delattr"};
+static int install_builtin_hooks(void) {
+    const char* names[] = {"getattr", "hasattr", "setattr", "delattr", "len"};
     vectorcallfunc replacements[] = {
-        getattr_vectorcall, hasattr_vectorcall, setattr_vectorcall, delattr_vectorcall
+        getattr_vectorcall, hasattr_vectorcall, setattr_vectorcall, delattr_vectorcall,
+        len_vectorcall
     };
     vectorcallfunc* originals[] = {
         &getattr_vectorcall_original, &hasattr_vectorcall_original,
-        &setattr_vectorcall_original, &delattr_vectorcall_original
+        &setattr_vectorcall_original, &delattr_vectorcall_original, &len_vectorcall_original
     };
     PyObject* builtins = PyEval_GetBuiltins();
     PyObject* functions[ARRAY_SIZE(names)];
@@ -928,7 +1101,7 @@ int PyTSAN_InitHooks() {
         goto done;
     }
 
-    res = install_attribute_builtins();
+    res = install_builtin_hooks();
     if (res < 0) {
         goto done;
     }

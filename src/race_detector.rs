@@ -137,6 +137,10 @@ impl AccessInfo {
             stack,
         }
     }
+
+    fn happens_before(&self, thread: &Thread) -> bool {
+        self.epoch <= thread.vclock.get_epoch(self.thread_id)
+    }
 }
 
 // Metadata about a read or write of a variable
@@ -206,27 +210,191 @@ impl Var {
         VarReadIterator::new(self)
     }
 
-    fn read(&mut self, thread: &Thread, stack: PyStack) -> Option<Access> {
-        self.add_read(AccessInfo::new(thread, stack));
-        // Check for a write-read race
+    // The last write, if it does not happen before thread's current epoch.
+    fn racing_write(&self, thread: &Thread) -> Option<Access> {
         self.last_write
             .as_ref()
-            .filter(|write| write.epoch > thread.vclock.get_epoch(write.thread_id))
+            .filter(|write| !write.happens_before(thread))
             .map(|write| Access::Write(write.clone()))
     }
 
-    fn write(&mut self, thread: &Thread, stack: PyStack) -> Option<Access> {
-        let previous = self.last_write.replace(AccessInfo::new(thread, stack));
-        // Check for a write-write race
-        if let Some(write) = previous {
-            if write.epoch > thread.vclock.get_epoch(write.thread_id) {
-                return Some(Access::Write(write));
-            }
-        }
-        // Check for a read-write race
+    // A recorded read that does not happen before thread's current epoch.
+    fn racing_read(&self, thread: &Thread) -> Option<Access> {
         self.iter_reads()
-            .find(|read| read.epoch > thread.vclock.get_epoch(read.thread_id))
+            .find(|read| !read.happens_before(thread))
             .map(|read| Access::Read(read.clone()))
+    }
+
+    fn read(&mut self, thread: &Thread, stack: PyStack) -> Option<Access> {
+        self.add_read(AccessInfo::new(thread, stack));
+        // Check for a write-read race
+        self.racing_write(thread)
+    }
+
+    fn write(&mut self, thread: &Thread, stack: PyStack) -> Option<Access> {
+        // Check for a write-write race, then for a read-write race
+        let race = self
+            .racing_write(thread)
+            .or_else(|| self.racing_read(thread));
+        self.last_write = Some(AccessInfo::new(thread, stack));
+        race
+    }
+}
+
+// Keys whose accesses are tracked separately for each dict. Further keys share
+// KEY_OVERFLOW_SLOTS locations, picked by hash.
+const MAX_TRACKED_KEYS: usize = 1024;
+const KEY_OVERFLOW_SLOTS: isize = 64;
+
+// The number of threads whose latest access an AccessSet remembers.
+const MAX_ACCESS_SET_THREADS: usize = 8;
+
+// The latest access from each of the last MAX_ACCESS_SET_THREADS threads.
+//
+// A thread's latest access is enough: anything ordered after it is also
+// ordered after the thread's earlier accesses.
+#[derive(Default)]
+struct AccessSet {
+    // Oldest first.
+    accesses: Vec<AccessInfo>,
+}
+
+impl AccessSet {
+    fn add(&mut self, info: AccessInfo) {
+        if let Some(index) = self
+            .accesses
+            .iter()
+            .position(|access| access.thread_id == info.thread_id)
+        {
+            self.accesses.remove(index);
+        } else if self.accesses.len() == MAX_ACCESS_SET_THREADS {
+            self.accesses.remove(0);
+        }
+        self.accesses.push(info);
+    }
+
+    fn racing(&self, thread: &Thread) -> Option<&AccessInfo> {
+        self.accesses
+            .iter()
+            .rev()
+            .find(|access| !access.happens_before(thread))
+    }
+}
+
+// The hash of a dict key. Equal keys have equal hashes, so keys with different
+// hashes never refer to the same entry.
+pub type KeyHash = isize;
+
+// Shadow state for single-key accesses to a dict.
+//
+// Each key has its own variable, so accesses to different keys never conflict.
+// The per-key reads and writes are also summarized for the whole dict, so that
+// operations on the whole dict (iteration, `len`, `clear`, ...) still conflict
+// with concurrent single-key accesses.
+#[derive(Default)]
+struct KeyedState {
+    keys: HashMap<KeyHash, Var>,
+    overflow: HashMap<isize, Var>,
+    reads: AccessSet,
+    writes: AccessSet,
+}
+
+impl KeyedState {
+    // Keys that share a location may be reported as racing with each other,
+    // but a key always maps to the same location.
+    fn key(&mut self, key: KeyHash) -> &mut Var {
+        if self.keys.len() < MAX_TRACKED_KEYS || self.keys.contains_key(&key) {
+            return self.keys.entry(key).or_insert_with(Var::new);
+        }
+        self.overflow
+            .entry(key.rem_euclid(KEY_OVERFLOW_SLOTS))
+            .or_insert_with(Var::new)
+    }
+}
+
+// A race found by a single-key access.
+pub struct KeyRace {
+    access: Access,
+    // Whether the other access was to the same key, rather than to the whole
+    // dict.
+    same_key: bool,
+}
+
+// Shadow state for an object accessed as a whole, plus per-key state for dicts.
+struct Shadow {
+    whole: Var,
+    keyed: Option<Box<KeyedState>>,
+}
+
+impl Shadow {
+    fn new() -> Self {
+        Self {
+            whole: Var::new(),
+            keyed: None,
+        }
+    }
+
+    fn read(&mut self, thread: &Thread, stack: PyStack) -> Option<Access> {
+        let race = self.whole.read(thread, stack);
+        race.or_else(|| {
+            let write = self.keyed.as_ref()?.writes.racing(thread)?;
+            Some(Access::Write(write.clone()))
+        })
+    }
+
+    fn write(&mut self, thread: &Thread, stack: PyStack) -> Option<Access> {
+        let race = self.whole.write(thread, stack).or_else(|| {
+            let keyed = self.keyed.as_ref()?;
+            if let Some(write) = keyed.writes.racing(thread) {
+                return Some(Access::Write(write.clone()));
+            }
+            let read = keyed.reads.racing(thread)?;
+            Some(Access::Read(read.clone()))
+        });
+        // Without a race, every recorded single-key access happens before this
+        // write, and so before every access that this write happens before.
+        // Any later access not ordered after this write races with it, so the
+        // per-key state is no longer needed.
+        if race.is_none() {
+            self.keyed = None;
+        }
+        race
+    }
+
+    fn read_key(&mut self, thread: &Thread, key: KeyHash, stack: PyStack) -> Option<KeyRace> {
+        let keyed = self.keyed.get_or_insert_with(Box::default);
+        let race = keyed.key(key).read(thread, stack.clone());
+        keyed.reads.add(AccessInfo::new(thread, stack));
+        match race {
+            Some(access) => Some(KeyRace {
+                access,
+                same_key: true,
+            }),
+            None => self.whole.racing_write(thread).map(|access| KeyRace {
+                access,
+                same_key: false,
+            }),
+        }
+    }
+
+    fn write_key(&mut self, thread: &Thread, key: KeyHash, stack: PyStack) -> Option<KeyRace> {
+        let keyed = self.keyed.get_or_insert_with(Box::default);
+        let race = keyed.key(key).write(thread, stack.clone());
+        keyed.writes.add(AccessInfo::new(thread, stack));
+        match race {
+            Some(access) => Some(KeyRace {
+                access,
+                same_key: true,
+            }),
+            None => self
+                .whole
+                .racing_write(thread)
+                .or_else(|| self.whole.racing_read(thread))
+                .map(|access| KeyRace {
+                    access,
+                    same_key: false,
+                }),
+        }
     }
 }
 
@@ -278,6 +446,13 @@ impl<'a> Iterator for VarReadIterator<'a> {
 //   - When a variable is written, we check that last write and the last N reads
 //     all "happen before" the write and update the last write.
 //
+// Accesses to a single dict entry (`d[k]`, `d.get(k)`, `STORE_GLOBAL`, ...)
+// are tracked per (dict, key) so that threads using different keys do not
+// race. Each such access also checks the dict's own variable, and is
+// summarized for it, so that whole-dict operations (iteration, `len`, `clear`,
+// `update`, ...) still conflict with concurrent single-key accesses. See
+// `Shadow`.
+//
 // This algorithm is outlined in more detail in the following papers:
 //
 //   - "FastTrack: Efficient and Precise Dynamic Race Detection"
@@ -289,7 +464,7 @@ pub struct RaceDetector {
 
     // State for "variables" (e.g. lists, dicts) that we monitor for races
     // TODO: This will scale poorly.
-    vars: Mutex<HashMap<Addr, Var>>,
+    vars: Mutex<HashMap<Addr, Shadow>>,
     attributes: Mutex<HashMap<Addr, HashMap<AttributeName, Var>>>,
 }
 
@@ -304,10 +479,10 @@ impl RaceDetector {
 
     fn map_var<F, T>(&self, vaddr: Addr, f: F) -> T
     where
-        F: FnOnce(&mut Var) -> T,
+        F: FnOnce(&mut Shadow) -> T,
     {
         let mut var_map = self.vars.lock().unwrap();
-        let var = var_map.entry(vaddr).or_insert_with(Var::new);
+        let var = var_map.entry(vaddr).or_insert_with(Shadow::new);
         f(var)
     }
 
@@ -324,6 +499,33 @@ impl RaceDetector {
     // Returns Some(Access) when a race is detected.
     pub fn handle_write(&self, thread: &Thread, vaddr: Addr, stack: PyStack) -> Option<Access> {
         self.map_var(vaddr, |var| var.write(thread, stack))
+    }
+
+    // Handle a read of the entry for key in the dict at vaddr.
+    //
+    // Conflicts with writes to the same key and with writes to the whole dict.
+    pub fn handle_key_read(
+        &self,
+        thread: &Thread,
+        vaddr: Addr,
+        key: KeyHash,
+        stack: PyStack,
+    ) -> Option<KeyRace> {
+        self.map_var(vaddr, |var| var.read_key(thread, key, stack))
+    }
+
+    // Handle a write of the entry for key in the dict at vaddr.
+    //
+    // Conflicts with accesses to the same key and with accesses to the whole
+    // dict.
+    pub fn handle_key_write(
+        &self,
+        thread: &Thread,
+        vaddr: Addr,
+        key: KeyHash,
+        stack: PyStack,
+    ) -> Option<KeyRace> {
+        self.map_var(vaddr, |var| var.write_key(thread, key, stack))
     }
 
     fn handle_attribute(
@@ -594,7 +796,31 @@ impl Race {
     }
 }
 
-fn report_race(vaddr: Addr, race: Race, log: &mut impl io::Write) -> io::Result<()> {
+// Quote a string given as code points, escaping quotes, backslashes, control
+// characters and lone surrogates.
+fn quote_code_points(code_points: &[u32]) -> String {
+    let mut quoted = String::from("\"");
+    for &code_point in code_points {
+        match code_point {
+            34 => quoted.push_str("\\\""),
+            92 => quoted.push_str("\\\\"),
+            0..=31 | 0xd800..=0xdfff => quoted.push_str(&format!("\\u{code_point:04x}")),
+            _ => quoted.push(char::from_u32(code_point).unwrap()),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+// `key` describes the dict key when both accesses were to the same key. It is
+// not part of the race's identity, so racing accesses at the same places on
+// different keys are reported once.
+fn report_race(
+    vaddr: Addr,
+    race: Race,
+    key: Option<&str>,
+    log: &mut impl io::Write,
+) -> io::Result<()> {
     {
         let mut reported = REPORTED_RACES.lock().unwrap();
         if reported.contains(&race) {
@@ -619,16 +845,10 @@ fn report_race(vaddr: Addr, race: Race, log: &mut impl io::Write) -> io::Result<
         unsafe { describe_object(vaddr) }
     )?;
     if let Some(name) = &race.attribute {
-        write!(log, "Attribute: \"")?;
-        for &codepoint in name {
-            match codepoint {
-                34 => write!(log, "\\\"")?,
-                92 => write!(log, "\\\\")?,
-                0..=31 | 0xd800..=0xdfff => write!(log, "\\u{codepoint:04x}")?,
-                _ => write!(log, "{}", char::from_u32(codepoint).unwrap())?,
-            }
-        }
-        writeln!(log, "\"")?;
+        writeln!(log, "Attribute: {}", quote_code_points(name))?;
+    }
+    if let Some(key) = key {
+        writeln!(log, "Key: {key}")?;
     }
     writeln!(log, "Current {}:", race.cur_access.to_str())?;
     print_stack(&race.cur_stack, log)?;
@@ -638,11 +858,11 @@ fn report_race(vaddr: Addr, race: Race, log: &mut impl io::Write) -> io::Result<
     Ok(())
 }
 
-fn report_race_to_log(vaddr: Addr, race: Race) -> io::Result<()> {
+fn report_race_to_log(vaddr: Addr, race: Race, key: Option<&str>) -> io::Result<()> {
     // Formatting the object description may call back into Python and re-enter
     // PyTSAN, so finish rendering before holding the non-reentrant log mutex.
     let mut buffer = Vec::new();
-    report_race(vaddr, race, &mut buffer)?;
+    report_race(vaddr, race, key, &mut buffer)?;
     let mut log = RACE_LOG
         .get_or_init(|| Mutex::new(Box::new(io::stderr())))
         .lock()
@@ -673,7 +893,7 @@ pub extern "C" fn PyTSAN_HandleWrite(obj: *const ffi::PyObject) -> c_int {
         return result;
     }
     if let Some(race) = race
-        && let Err(e) = report_race_to_log(vaddr, race)
+        && let Err(e) = report_race_to_log(vaddr, race, None)
     {
         eprintln!("failed to report race: {e}");
     }
@@ -703,11 +923,114 @@ pub extern "C" fn PyTSAN_HandleRead(obj: *const ffi::PyObject) -> c_int {
         return result;
     }
     if let Some(race) = race
-        && let Err(e) = report_race_to_log(vaddr, race)
+        && let Err(e) = report_race_to_log(vaddr, race, None)
     {
         eprintln!("failed to report race: {e}");
     }
     0
+}
+
+unsafe extern "C" {
+    fn PyTSAN_KeyHash(key: *mut ffi::PyObject, hash: *mut ffi::Py_hash_t) -> c_int;
+}
+
+// The number of code points of a str key shown in a report.
+const MAX_KEY_DESCRIPTION: ffi::Py_ssize_t = 100;
+
+// Describe a dict key for a report without running Python code.
+unsafe fn describe_key(key: *mut ffi::PyObject, hash: KeyHash) -> String {
+    unsafe {
+        if ffi::PyUnicode_Check(key) != 0 {
+            let length = ffi::PyUnicode_GetLength(key);
+            let shown = length.min(MAX_KEY_DESCRIPTION);
+            let code_points: Vec<u32> = (0..shown)
+                .map(|index| ffi::PyUnicode_ReadChar(key, index))
+                .collect();
+            let quoted = quote_code_points(&code_points);
+            return if shown < length {
+                format!("{quoted}...")
+            } else {
+                quoted
+            };
+        }
+        if key == ffi::Py_True() {
+            return "True".to_owned();
+        }
+        if key == ffi::Py_False() {
+            return "False".to_owned();
+        }
+        if key == ffi::Py_None() {
+            return "None".to_owned();
+        }
+        if ffi::PyType_Check(key) != 0 {
+            let name = CStr::from_ptr((*(key as *mut ffi::PyTypeObject)).tp_name);
+            return format!("<class '{}'>", name.to_string_lossy());
+        }
+        if ffi::PyLong_Check(key) != 0 {
+            let mut overflow = 0;
+            let value = ffi::PyLong_AsLongLongAndOverflow(key, &mut overflow);
+            if overflow == 0 {
+                return value.to_string();
+            }
+        }
+        format!(
+            "<{} object with hash {hash}>",
+            get_object_type_name(key as Addr)
+        )
+    }
+}
+
+// Handle an access to the entry for key in dict. Keys whose hash cannot be
+// computed without running Python code are treated as an access to the whole
+// dict.
+fn handle_key(dict: *const ffi::PyObject, key: *mut ffi::PyObject, kind: AccessKind) -> c_int {
+    let mut hash: ffi::Py_hash_t = 0;
+    if unsafe { PyTSAN_KeyHash(key, &mut hash) } == 0 {
+        return match kind {
+            AccessKind::Read => PyTSAN_HandleRead(dict),
+            AccessKind::Write => PyTSAN_HandleWrite(dict),
+        };
+    }
+    let Some(_guard) = HookGuard::enter() else {
+        return 0;
+    };
+    let stack = get_py_stack();
+
+    let vaddr = dict as Addr;
+    let mut found = None;
+    let result = map_thread(|thread| {
+        found = match kind {
+            AccessKind::Read => DETECTOR.handle_key_read(thread, vaddr, hash, stack.clone()),
+            AccessKind::Write => DETECTOR.handle_key_write(thread, vaddr, hash, stack.clone()),
+        };
+    });
+    if result < 0 {
+        return result;
+    }
+    if let Some(KeyRace { access, same_key }) = found {
+        let race = Race::new(stack, kind, access.stack().clone(), access.kind());
+        let key = same_key.then(|| unsafe { describe_key(key, hash) });
+        if let Err(e) = report_race_to_log(vaddr, race, key.as_deref()) {
+            eprintln!("failed to report race: {e}");
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyTSAN_HandleKeyRead(
+    dict: *const ffi::PyObject,
+    key: *mut ffi::PyObject,
+) -> c_int {
+    handle_key(dict, key, AccessKind::Read)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyTSAN_HandleKeyWrite(
+    dict: *const ffi::PyObject,
+    key: *mut ffi::PyObject,
+) -> c_int {
+    handle_key(dict, key, AccessKind::Write)
 }
 
 // `_thread._local`, whose instances (including those of `threading.local`
@@ -753,7 +1076,7 @@ fn handle_attribute(
         {
             let mut race = Race::new(stack, kind, previous.stack().clone(), previous.kind());
             race.attribute = Some(name);
-            if let Err(error) = report_race_to_log(obj as Addr, race) {
+            if let Err(error) = report_race_to_log(obj as Addr, race, None) {
                 eprintln!("failed to report race: {error}");
             }
         }
@@ -883,7 +1206,7 @@ mod tests {
         let mut race = Race::new(vec![], AccessKind::Read, vec![], AccessKind::Write);
         for name in [vec![34, 92, 10, 0, 0xd800, 0x1f642], vec![u32::from('x')]] {
             race.attribute = Some(name);
-            report_race(0, race.clone(), &mut buffer).unwrap();
+            report_race(0, race.clone(), None, &mut buffer).unwrap();
         }
         let output = String::from_utf8(buffer).unwrap();
         assert!(output.contains("Attribute: \"\\\"\\\\\\u000a\\u0000\\ud800🙂\""));
@@ -1039,6 +1362,182 @@ mod tests {
     }
 
     #[test]
+    fn test_distinct_keys_do_not_race() {
+        let t0 = Thread::new(100);
+        let t1 = Thread::new(200);
+        let rd = RaceDetector::new();
+        assert!(rd.handle_key_write(&t0, 0, 1, vec![]).is_none());
+        assert!(rd.handle_key_read(&t0, 0, 1, vec![]).is_none());
+        assert!(
+            rd.handle_key_write(&t1, 0, 2, vec![]).is_none(),
+            "writes to different keys should not race"
+        );
+        assert!(rd.handle_key_read(&t1, 0, 2, vec![]).is_none());
+    }
+
+    #[test]
+    fn test_same_key_races() {
+        for (first, second) in [
+            (AccessKind::Write, AccessKind::Write),
+            (AccessKind::Read, AccessKind::Write),
+            (AccessKind::Write, AccessKind::Read),
+            (AccessKind::Read, AccessKind::Read),
+        ] {
+            let t0 = Thread::new(100);
+            let t1 = Thread::new(200);
+            let rd = RaceDetector::new();
+            let access = |thread: &Thread, kind| match kind {
+                AccessKind::Read => rd.handle_key_read(thread, 0, 7, vec![]),
+                AccessKind::Write => rd.handle_key_write(thread, 0, 7, vec![]),
+            };
+            assert!(access(&t0, first).is_none());
+            let race = access(&t1, second);
+            if first == AccessKind::Read && second == AccessKind::Read {
+                assert!(race.is_none(), "reads of one key should not race");
+                continue;
+            }
+            let race = race.expect("accesses to one key should race");
+            assert!(race.same_key);
+            assert_eq!(race.access.kind(), first);
+        }
+    }
+
+    #[test]
+    fn test_whole_dict_accesses_race_with_key_accesses() {
+        // (first is whole-dict, first kind, second kind, expected race)
+        let cases = [
+            (true, AccessKind::Read, AccessKind::Write, true),
+            (true, AccessKind::Write, AccessKind::Read, true),
+            (true, AccessKind::Write, AccessKind::Write, true),
+            (true, AccessKind::Read, AccessKind::Read, false),
+            (false, AccessKind::Write, AccessKind::Read, true),
+            (false, AccessKind::Read, AccessKind::Write, true),
+            (false, AccessKind::Write, AccessKind::Write, true),
+            (false, AccessKind::Read, AccessKind::Read, false),
+        ];
+        for (whole_first, first, second, expected) in cases {
+            let t0 = Thread::new(100);
+            let t1 = Thread::new(200);
+            let rd = RaceDetector::new();
+            let whole = |thread: &Thread, kind| match kind {
+                AccessKind::Read => rd.handle_read(thread, 0, vec![]),
+                AccessKind::Write => rd.handle_write(thread, 0, vec![]),
+            };
+            let key = |thread: &Thread, kind| match kind {
+                AccessKind::Read => rd.handle_key_read(thread, 0, 7, vec![]),
+                AccessKind::Write => rd.handle_key_write(thread, 0, 7, vec![]),
+            };
+            let race = if whole_first {
+                assert!(whole(&t0, first).is_none());
+                key(&t1, second).map(|race| {
+                    assert!(!race.same_key);
+                    race.access
+                })
+            } else {
+                assert!(key(&t0, first).is_none());
+                whole(&t1, second)
+            };
+            assert_eq!(
+                race.map(|access| access.kind()),
+                expected.then_some(first),
+                "whole_first={whole_first} first={first:?} second={second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_whole_dict_write_drops_ordered_key_state() {
+        let mut t0 = Thread::new(100);
+        let mut t1 = Thread::new(200);
+        let rd = RaceDetector::new();
+        let (dict, lock) = (0, 1);
+        with_lock![lock, rd, t0, {
+            assert!(rd.handle_key_write(&t0, dict, 1, vec![]).is_none());
+        }];
+        with_lock![lock, rd, t1, {
+            assert!(rd.handle_write(&t1, dict, vec![]).is_none());
+        }];
+        assert!(rd.vars.lock().unwrap()[&dict].keyed.is_none());
+        // Later unordered accesses race with the whole-dict write instead.
+        let race = rd
+            .handle_key_read(&t0, dict, 1, vec![])
+            .expect("a key read should race with an unordered clear");
+        assert!(!race.same_key);
+        rd.remove_object(dict);
+        assert!(!rd.vars.lock().unwrap().contains_key(&dict));
+    }
+
+    #[test]
+    fn test_racing_whole_dict_write_keeps_key_state() {
+        let t0 = Thread::new(100);
+        let t1 = Thread::new(200);
+        let t2 = Thread::new(300);
+        let rd = RaceDetector::new();
+        assert!(rd.handle_key_write(&t0, 0, 1, vec![]).is_none());
+        assert!(rd.handle_write(&t1, 0, vec![]).is_some());
+        let race = rd
+            .handle_key_read(&t2, 0, 1, vec![])
+            .expect("the key read should still race");
+        assert!(race.same_key, "the earlier write to the key should be kept");
+    }
+
+    #[test]
+    fn test_key_state_is_bounded() {
+        let t0 = Thread::new(100);
+        let t1 = Thread::new(200);
+        let rd = RaceDetector::new();
+        let tracked = MAX_TRACKED_KEYS as KeyHash;
+        for key in 0..tracked {
+            assert!(rd.handle_key_write(&t0, 0, key, vec![]).is_none());
+        }
+        assert!(
+            rd.handle_key_write(&t1, 0, tracked + 5, vec![]).is_none(),
+            "an untracked key should not share state with a tracked key"
+        );
+        let race = rd.handle_key_write(&t0, 0, tracked + 5 + KEY_OVERFLOW_SLOTS, vec![]);
+        assert!(
+            race.is_some_and(|race| race.same_key),
+            "untracked keys that share a slot are reported as racing"
+        );
+        for key in tracked..tracked * 4 {
+            rd.handle_key_write(&t0, 0, key, vec![]);
+        }
+        let vars = rd.vars.lock().unwrap();
+        let keyed = vars[&0].keyed.as_ref().unwrap();
+        assert_eq!(keyed.keys.len(), MAX_TRACKED_KEYS);
+        assert_eq!(keyed.overflow.len(), KEY_OVERFLOW_SLOTS as usize);
+    }
+
+    #[test]
+    fn test_access_set_keeps_latest_access_per_thread() {
+        let mut set = AccessSet::default();
+        let mut t0 = Thread::new(100);
+        set.add(AccessInfo::new(&t0, Vec::new()));
+        t0.incr_epoch();
+        set.add(AccessInfo::new(&t0, Vec::new()));
+        assert_eq!(set.accesses.len(), 1);
+        assert_eq!(set.accesses[0].epoch, t0.epoch());
+
+        let threads: Vec<_> = (0..MAX_ACCESS_SET_THREADS as ThreadID + 1)
+            .map(|id| Thread::new(id + 1000))
+            .collect();
+        for thread in &threads {
+            set.add(AccessInfo::new(thread, Vec::new()));
+        }
+        assert_eq!(set.accesses.len(), MAX_ACCESS_SET_THREADS);
+        assert!(set.accesses.iter().all(|access| access.thread_id != t0.id));
+    }
+
+    #[test]
+    fn test_key_report_names() {
+        let mut buffer = Vec::new();
+        let race = Race::new(vec![], AccessKind::Write, vec![], AccessKind::Write);
+        report_race(0, race, Some("\"k\""), &mut buffer).unwrap();
+        let output = String::from_utf8(buffer).unwrap();
+        assert!(output.contains("):\nKey: \"k\"\nCurrent write:\n"));
+    }
+
+    #[test]
     fn test_ordered_read_write() {
         let mut t0 = Thread::new(100);
         let mut t1 = Thread::new(200);
@@ -1141,10 +1640,10 @@ mod tests {
             prev_access: AccessKind::Write,
         };
         let mut buffer: Vec<u8> = Vec::new();
-        let _ = report_race(0, race0.clone(), &mut buffer);
-        let _ = report_race(0, race0.clone(), &mut buffer);
-        let _ = report_race(0, race1.clone(), &mut buffer);
-        let _ = report_race(0, race1.clone(), &mut buffer);
+        let _ = report_race(0, race0.clone(), None, &mut buffer);
+        let _ = report_race(0, race0.clone(), None, &mut buffer);
+        let _ = report_race(0, race1.clone(), None, &mut buffer);
+        let _ = report_race(0, race1.clone(), None, &mut buffer);
         let expected = "====================
 WARNING: PyTSAN: write-read race on 0x0 (<null>):
 Current read:

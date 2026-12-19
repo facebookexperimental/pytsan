@@ -1,0 +1,13 @@
+; CHECK: WARNING: PyTSAN: write-write race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Key: 42
+; CHECK: WARNING: PyTSAN: write-write race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Key: <class 'int'>
+; CHECK: WARNING: PyTSAN: write-write race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Key: {{(1|True)}}
+; Keys hashed by Python code are tracked on the whole dict, so distinct keys race.
+; CHECK: WARNING: PyTSAN: write-write race on 0x{{[0-9a-f]+}} (dict):
+; CHECK-NEXT: Current write:
+; CHECK-NEXT:   File '{{[^']+}}', line {{[0-9]+}}, in store_custom
+; Distinct int, float, bytes, None and identity-hashed keys are tracked per key
+; and don't race. That phase runs last, so nothing may follow.
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} (dict):

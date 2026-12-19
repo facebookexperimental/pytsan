@@ -74,6 +74,11 @@ Precise Dynamic Race
 Detection](https://users.soe.ucsc.edu/~cormac/papers/pldi09.pdf) to identify
 races.
 
+Dict operations on a single key (`d[k]`, `d.get(k)`, `k in d`, module globals,
+...) are tracked per key, so threads that use different keys of a dict do not
+race. Operations on the whole dict (iteration, `len`, `clear`, `update`, ...)
+race with unsynchronized operations on any key.
+
 ## License
 
 PyTSAN is MIT licensed, as found in the LICENSE file.
