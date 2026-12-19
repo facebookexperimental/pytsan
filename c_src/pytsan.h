@@ -9,6 +9,8 @@
 // These all return 0 on success or -1 with a Python exception set on error.
 int PyTSAN_HandleLock(const PyObject* lock);
 int PyTSAN_HandleUnlock(const PyObject* lock);
+// Release obj without discarding what earlier releases of it published.
+int PyTSAN_HandleReleaseMerge(const PyObject* obj);
 int PyTSAN_HandleWrite(const PyObject* obj);
 int PyTSAN_HandleRead(const PyObject* obj);
 int PyTSAN_HandleAttrWrite(const PyObject* obj, PyObject* name);
