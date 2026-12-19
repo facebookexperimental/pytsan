@@ -1,0 +1,5 @@
+; A fully loaded module's top-level writes are ordered before later imports of it,
+; and the import system's module-lock table is protected by the global import lock.
+; (Races on `sys.modules` itself are distinct-key accesses and are still reported.)
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} (Settings):
+; CHECK-NOT: in _get_module_lock
