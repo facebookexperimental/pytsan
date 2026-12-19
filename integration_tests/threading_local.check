@@ -1,0 +1,2 @@
+; Each thread sees its own attributes on a threading.local.
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} ({{(_thread._local|State)}}):

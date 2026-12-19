@@ -111,6 +111,13 @@ impl Lock {
         self.vclock = thread.vclock.clone();
         thread.vclock.incr(thread.id);
     }
+
+    // Like `release`, but keep what earlier releases published. Used for
+    // objects with several concurrent publishers, such as queues.
+    fn release_merge(&mut self, thread: &mut Thread) {
+        self.vclock.join(&thread.vclock);
+        thread.vclock.incr(thread.id);
+    }
 }
 
 type PyStack = Vec<CallStackEntry>;
@@ -358,6 +365,11 @@ impl RaceDetector {
         self.map_lock(laddr, |lock| lock.release(thread));
     }
 
+    // Handle a merging release of laddr by thread
+    pub fn handle_release_merge(&self, thread: &mut Thread, laddr: Addr) {
+        self.map_lock(laddr, |lock| lock.release_merge(thread));
+    }
+
     // Remove tracking (if any) from addr, called when Python objects are
     // destroyed.
     pub fn remove_object(&self, addr: Addr) {
@@ -474,6 +486,14 @@ pub extern "C" fn PyTSAN_HandleUnlock(lock: *const ffi::PyObject) -> c_int {
         return 0;
     };
     map_thread(|thread| DETECTOR.handle_unlock(thread, lock as Addr))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyTSAN_HandleReleaseMerge(obj: *const ffi::PyObject) -> c_int {
+    let Some(_guard) = HookGuard::enter() else {
+        return 0;
+    };
+    map_thread(|thread| DETECTOR.handle_release_merge(thread, obj as Addr))
 }
 
 // Get the type name of a Python object from its address.
@@ -690,11 +710,30 @@ pub extern "C" fn PyTSAN_HandleRead(obj: *const ffi::PyObject) -> c_int {
     0
 }
 
+// `_thread._local`, whose instances (including those of `threading.local`
+// subclasses) give every thread its own attributes.
+static THREAD_LOCAL_TYPE: OnceLock<Py<PyAny>> = OnceLock::new();
+
+pub fn init_thread_local_type(py: Python<'_>) -> PyResult<()> {
+    let local_type = py.import("_thread")?.getattr("_local")?;
+    let _ = THREAD_LOCAL_TYPE.set(local_type.unbind());
+    Ok(())
+}
+
+fn is_thread_local(obj: *const ffi::PyObject) -> bool {
+    THREAD_LOCAL_TYPE.get().is_some_and(|local_type| unsafe {
+        ffi::PyObject_TypeCheck(obj as *mut _, local_type.as_ptr() as *mut ffi::PyTypeObject) != 0
+    })
+}
+
 fn handle_attribute(
     obj: *const ffi::PyObject,
     name: *mut ffi::PyObject,
     kind: AccessKind,
 ) -> c_int {
+    if is_thread_local(obj) {
+        return 0;
+    }
     let Some(_guard) = HookGuard::enter() else {
         return 0;
     };
@@ -938,6 +977,27 @@ mod tests {
             let racing_access = res.expect("No racing access!");
             assert!(matches!(racing_access, Access::Read(_)));
         }];
+    }
+
+    #[test]
+    fn test_release_merge_keeps_earlier_releases() {
+        let mut t0 = Thread::new(100);
+        let mut t1 = Thread::new(200);
+        let mut t2 = Thread::new(300);
+        let rd = RaceDetector::new();
+        let (a, b, queue) = (0, 1, 2);
+
+        assert!(rd.handle_write(&t0, a, Vec::new()).is_none());
+        rd.handle_release_merge(&mut t0, queue);
+        assert!(rd.handle_write(&t1, b, Vec::new()).is_none());
+        rd.handle_release_merge(&mut t1, queue);
+
+        rd.handle_lock(&mut t2, queue);
+        assert!(
+            rd.handle_read(&t2, a, Vec::new()).is_none(),
+            "the first publisher's write should still be ordered after a second release"
+        );
+        assert!(rd.handle_read(&t2, b, Vec::new()).is_none());
     }
 
     #[test]
