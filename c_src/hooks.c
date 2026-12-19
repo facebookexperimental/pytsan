@@ -99,9 +99,28 @@ DEFINE_METH_O_HOOK(PyTSAN_rlock_release, PyTSAN_HandleUnlock)
 // NOLINTNEXTLINE(facebook-avoid-non-const-global-variables)
 DEFINE_LOCK_ACQUIRE_HOOK(PyTSAN_rlock_acquire, PyTSAN_rlock_release)
 
+// `threading.Condition.wait()` releases and reacquires an RLock through these
+// instead of `release()` and `acquire()`.
+DEFINE_METH_O_HOOK(PyTSAN_rlock_release_save, PyTSAN_HandleUnlock)
+
+static PyCFunction PyTSAN_rlock_acquire_restore_original;
+static PyObject* PyTSAN_rlock_acquire_restore(PyObject* self, PyObject* args) {
+    PyObject* res = PyTSAN_rlock_acquire_restore_original(self, args);
+    if (res != NULL && PyTSAN_HandleLock(self) < 0) {
+        Py_DECREF(res);
+        PyObject* exc = PyErr_GetRaisedException();
+        Py_XDECREF(PyTSAN_rlock_release_save_original(self, NULL));
+        PyErr_SetRaisedException(exc);
+        return NULL;
+    }
+    return res;
+}
+
 static const Hook rlock_hooks[] = {
   HOOK("acquire", PyTSAN_rlock_acquire),
   HOOK("release", PyTSAN_rlock_release),
+  HOOK("_release_save", PyTSAN_rlock_release_save),
+  HOOK("_acquire_restore", PyTSAN_rlock_acquire_restore),
   ALIAS_HOOK("__enter__", PyTSAN_rlock_acquire),
   ALIAS_HOOK("__exit__", PyTSAN_rlock_release)
 };

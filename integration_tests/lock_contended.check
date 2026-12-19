@@ -1,0 +1,2 @@
+; A thread that blocks on a lock must synchronize with the release that hands it the lock.
+; CHECK-NOT: WARNING: PyTSAN: {{.*}} (Protected):
