@@ -503,6 +503,222 @@ static void install_function_hooks(const FunctionHook* hooks, size_t num_hooks, 
     }
 }
 
+// Imports.
+//
+// The import system's global lock (`_imp.acquire_lock()`) protects
+// `importlib._bootstrap`'s module-lock table and is implemented in C.
+DEFINE_METH_O_HOOK(PyTSAN_imp_release_lock, PyTSAN_HandleUnlock)
+
+static PyCFunction PyTSAN_imp_acquire_lock_original;
+static PyObject* PyTSAN_imp_acquire_lock(PyObject* module, PyObject* unused) {
+    PyObject* res = PyTSAN_imp_acquire_lock_original(module, unused);
+    if (res != NULL && PyTSAN_HandleLock(module) < 0) {
+        Py_DECREF(res);
+        PyObject* exc = PyErr_GetRaisedException();
+        Py_XDECREF(PyTSAN_imp_release_lock_original(module, NULL));
+        PyErr_SetRaisedException(exc);
+        return NULL;
+    }
+    return res;
+}
+
+static const FunctionHook imp_function_hooks[] = {
+  {"acquire_lock", PyTSAN_imp_acquire_lock, &PyTSAN_imp_acquire_lock_original},
+  {"release_lock", PyTSAN_imp_release_lock, &PyTSAN_imp_release_lock_original},
+};
+
+// Module publication.
+//
+// A thread that finishes executing a module records a release on the module
+// object, and every import that hands a module to its caller records an
+// acquire on it. Without this, a module's top-level writes race with every
+// thread that later imports it through `sys.modules` without blocking on the
+// module's import lock. The release merges so that publishing an object a
+// second time (a module can replace itself in `sys.modules` with an existing
+// object) does not discard the first publication.
+//
+// `importlib._bootstrap._load_unlocked` (which executes a module) and
+// `_gcd_import` (`importlib.import_module`), and `builtins.__import__` (the
+// `import` statement and lazy-import resolution), are replaced with builtins
+// whose self is the original callable.
+
+static PyObject* PyTSAN_load_unlocked(PyObject* original, PyObject* const* args,
+                                      Py_ssize_t nargs, PyObject* kwnames) {
+    PyObject* module = PyObject_Vectorcall(original, args, nargs, kwnames);
+    if (module != NULL && PyTSAN_HandleReleaseMerge(module) < 0) {
+        Py_CLEAR(module);
+    }
+    return module;
+}
+
+static PyObject* PyTSAN_gcd_import(PyObject* original, PyObject* const* args,
+                                   Py_ssize_t nargs, PyObject* kwnames) {
+    PyObject* module = PyObject_Vectorcall(original, args, nargs, kwnames);
+    if (module != NULL && PyTSAN_HandleLock(module) < 0) {
+        Py_CLEAR(module);
+    }
+    return module;
+}
+
+static int acquire_module_named(PyObject* name) {
+    if (name == NULL) {
+        return -1;
+    }
+    PyObject* module = PyImport_GetModule(name);
+    Py_DECREF(name);
+    if (module == NULL) {
+        return PyErr_Occurred() ? -1 : 0;
+    }
+    int err = PyTSAN_HandleLock(module);
+    Py_DECREF(module);
+    return err;
+}
+
+// `import a.b.c` returns `a`, but `a.b` and `a.b.c` are reachable from it.
+static int acquire_dotted_parents(PyObject* name) {
+    Py_ssize_t length = PyUnicode_GetLength(name);
+    for (Py_ssize_t i = 0; i < length; i++) {
+        if (PyUnicode_ReadChar(name, i) == '.' &&
+            acquire_module_named(PyUnicode_Substring(name, 0, i)) < 0) {
+            return -1;
+        }
+    }
+    return acquire_module_named(Py_NewRef(name));
+}
+
+// `from m import x` returns `m`; if `m.x` is a submodule, it is what the caller
+// receives.
+static int acquire_fromlist_submodules(PyObject* module, PyObject* fromlist) {
+    PyObject* base = PyModule_Check(module) ? PyModule_GetNameObject(module) : NULL;
+    if (base == NULL) {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject* iter = PyObject_GetIter(fromlist);
+    if (iter == NULL) {
+        Py_DECREF(base);
+        return -1;
+    }
+    int err = 0;
+    PyObject* item;
+    while (err == 0 && (item = PyIter_Next(iter)) != NULL) {
+        if (PyUnicode_Check(item) && PyUnicode_CompareWithASCIIString(item, "*") != 0) {
+            err = acquire_module_named(PyUnicode_FromFormat("%U.%U", base, item));
+        }
+        Py_DECREF(item);
+    }
+    Py_DECREF(iter);
+    Py_DECREF(base);
+    return err < 0 || PyErr_Occurred() ? -1 : 0;
+}
+
+static PyObject* get_import_arg(PyObject* const* args, Py_ssize_t nargs, PyObject* kwnames,
+                                Py_ssize_t index, const char* keyword) {
+    if (index < nargs) {
+        return args[index];
+    }
+    Py_ssize_t nkw = kwnames == NULL ? 0 : PyTuple_GET_SIZE(kwnames);
+    for (Py_ssize_t i = 0; i < nkw; i++) {
+        if (PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(kwnames, i), keyword) == 0) {
+            return args[nargs + i];
+        }
+    }
+    return NULL;
+}
+
+// __import__(name, globals=None, locals=None, fromlist=(), level=0)
+static int acquire_imported(PyObject* res, PyObject* const* args, Py_ssize_t nargs,
+                            PyObject* kwnames) {
+    if (PyTSAN_HandleLock(res) < 0) {
+        return -1;
+    }
+    PyObject* name = get_import_arg(args, nargs, kwnames, 0, "name");
+    PyObject* fromlist = get_import_arg(args, nargs, kwnames, 3, "fromlist");
+    PyObject* level = get_import_arg(args, nargs, kwnames, 4, "level");
+    int has_fromlist = fromlist == NULL ? 0 : PyObject_IsTrue(fromlist);
+    if (has_fromlist < 0) {
+        return -1;
+    }
+    if (has_fromlist) {
+        return acquire_fromlist_submodules(res, fromlist);
+    }
+    // Only an absolute name can be looked up directly.
+    long ilevel = level == NULL ? 0 : PyLong_AsLong(level);
+    if (ilevel == -1 && PyErr_Occurred()) {
+        return -1;
+    }
+    if (ilevel != 0 || name == NULL || !PyUnicode_Check(name)) {
+        return 0;
+    }
+    return acquire_dotted_parents(name);
+}
+
+static PyObject* PyTSAN_import(PyObject* original, PyObject* const* args, Py_ssize_t nargs,
+                               PyObject* kwnames) {
+    PyObject* res = PyObject_Vectorcall(original, args, nargs, kwnames);
+    if (res != NULL && acquire_imported(res, args, nargs, kwnames) < 0) {
+        Py_CLEAR(res);
+    }
+    return res;
+}
+
+static PyMethodDef load_unlocked_def = {
+    "_load_unlocked", _PyCFunction_CAST(PyTSAN_load_unlocked), METH_FASTCALL | METH_KEYWORDS, NULL};
+static PyMethodDef gcd_import_def = {
+    "_gcd_import", _PyCFunction_CAST(PyTSAN_gcd_import), METH_FASTCALL | METH_KEYWORDS, NULL};
+static PyMethodDef import_def = {
+    "__import__", _PyCFunction_CAST(PyTSAN_import), METH_FASTCALL | METH_KEYWORDS, NULL};
+
+typedef struct {
+    PyObject* owner;
+    const char* name;
+    PyMethodDef* def;
+    PyObject* wrapper;
+} Wrapper;
+
+// Build every wrapper before installing any of them, so a failure leaves the
+// import system untouched.
+static int install_import_wrappers(void) {
+    PyObject* bootstrap = PyImport_ImportModule("_frozen_importlib");
+    if (bootstrap == NULL) {
+        return -1;
+    }
+    PyObject* builtins = PyEval_GetBuiltins();
+    Wrapper wrappers[] = {
+        {bootstrap, "_load_unlocked", &load_unlocked_def, NULL},
+        {bootstrap, "_gcd_import", &gcd_import_def, NULL},
+        {builtins, "__import__", &import_def, NULL},
+    };
+    int res = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(wrappers) && res == 0; i++) {
+        PyObject* original = PyDict_Check(wrappers[i].owner)
+            ? Py_XNewRef(PyDict_GetItemString(wrappers[i].owner, wrappers[i].name))
+            : PyObject_GetAttrString(wrappers[i].owner, wrappers[i].name);
+        if (original == NULL) {
+            if (!PyErr_Occurred()) {
+                PyErr_Format(PyExc_RuntimeError, "missing %s", wrappers[i].name);
+            }
+            res = -1;
+            break;
+        }
+        wrappers[i].wrapper = PyCFunction_New(wrappers[i].def, original);
+        Py_DECREF(original);
+        if (wrappers[i].wrapper == NULL) {
+            res = -1;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(wrappers) && res == 0; i++) {
+        res = PyDict_Check(wrappers[i].owner)
+            ? PyDict_SetItemString(wrappers[i].owner, wrappers[i].name, wrappers[i].wrapper)
+            : PyObject_SetAttrString(wrappers[i].owner, wrappers[i].name, wrappers[i].wrapper);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(wrappers); i++) {
+        Py_XDECREF(wrappers[i].wrapper);
+    }
+    Py_DECREF(bootstrap);
+    return res;
+}
+
 typedef struct {
     const Hook* hooks;
     size_t num_hooks;
@@ -606,6 +822,8 @@ int PyTSAN_InitHooks() {
     PyTypeObject* simplequeue_type = NULL;
     HookBinding* simplequeue_binding = NULL;
     PyMethodDef* thread_function_defs[ARRAY_SIZE(thread_function_hooks)];
+    PyObject* imp_mod = NULL;
+    PyMethodDef* imp_function_defs[ARRAY_SIZE(imp_function_hooks)];
     int res = 0;
 
     mod = PyImport_ImportModule("_thread");
@@ -693,6 +911,23 @@ int PyTSAN_InitHooks() {
         goto done;
     }
 
+    imp_mod = PyImport_ImportModule("_imp");
+    if (imp_mod == NULL) {
+        res = -1;
+        goto done;
+    }
+
+    res = get_function_hooks(
+        imp_mod, imp_function_hooks, ARRAY_SIZE(imp_function_hooks), imp_function_defs);
+    if (res < 0) {
+        goto done;
+    }
+
+    res = install_import_wrappers();
+    if (res < 0) {
+        goto done;
+    }
+
     res = install_attribute_builtins();
     if (res < 0) {
         goto done;
@@ -707,6 +942,7 @@ int PyTSAN_InitHooks() {
     install_hooks(simplequeue_binding);
     install_function_hooks(
         thread_function_hooks, ARRAY_SIZE(thread_function_hooks), thread_function_defs);
+    install_function_hooks(imp_function_hooks, ARRAY_SIZE(imp_function_hooks), imp_function_defs);
 
 done:
     Py_XDECREF(mod);
@@ -718,6 +954,7 @@ done:
     free_hook_binding(list_binding);
     free_hook_binding(thread_handle_binding);
     Py_XDECREF(queue_mod);
+    Py_XDECREF(imp_mod);
     Py_XDECREF(simplequeue_type);
     free_hook_binding(simplequeue_binding);
     return res;
