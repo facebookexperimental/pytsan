@@ -41,7 +41,9 @@ class IntegrationTest(unittest.TestCase):
                 str(filecheck) if filecheck.is_file() else "filecheck",
                 str(check),
             ],
-            input=output or "\n",  # LLVM FileCheck requires nonempty input.
+            # LLVM FileCheck requires nonempty input, and the Python filecheck
+            # used by the GitHub CI also rejects whitespace-only input.
+            input=output if output.strip() else "(empty PyTSAN log)\n",
             capture_output=True,
             text=True,
             timeout=30,
